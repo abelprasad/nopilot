@@ -216,6 +216,16 @@ pub fn format_uptime(ms: u64) -> String {
     }
 }
 
+/// Ring value text: percent with its sign ("7%", "78%", "100%"),
+/// en dash when the stat is not sampled yet. The sign is part of
+/// the value so the circles read the same as the slider percents.
+pub fn ring_value_text(value: Option<u32>) -> String {
+    match value {
+        Some(v) => format!("{v}%"),
+        None => "\u{2013}".into(),
+    }
+}
+
 /// Exact physical-memory percent in use. MEMORYSTATUSEX
 /// dwMemoryLoad is documented as approximate; total/avail is not.
 pub fn ram_pct(total: u64, avail: u64) -> u32 {
@@ -448,6 +458,14 @@ mod tests {
         assert_eq!(format_uptime(45 * 60_000), "45m");
         assert_eq!(format_uptime((3 * 60 + 12) * 60_000), "3h 12m");
         assert_eq!(format_uptime((2 * 24 * 60 + 4 * 60 + 30) * 60_000), "2d 4h");
+    }
+
+    #[test]
+    fn ring_values_carry_percent_sign() {
+        assert_eq!(ring_value_text(Some(7)), "7%");
+        assert_eq!(ring_value_text(Some(78)), "78%");
+        assert_eq!(ring_value_text(Some(100)), "100%");
+        assert_eq!(ring_value_text(None), "\u{2013}");
     }
 
     #[test]

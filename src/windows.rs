@@ -3363,19 +3363,20 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
 
         // Ring values + captions. Centers shared with rasterizer.
         let centers = nopilot::overlay::ring_centers(st.stats.battery_pct.is_some());
-        let cpu_text = st
-            .stats
-            .cpu_pct
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "\u{2013}".into());
+        let cpu_text = nopilot::overlay::ring_value_text(st.stats.cpu_pct);
         let mut ring_labels: Vec<(String, String, u32, u32)> = vec![
             (cpu_text, "CPU".into(), TEXT1, TEXT2),
-            (st.stats.ram_pct.to_string(), "Memory".into(), TEXT1, TEXT2),
+            (
+                nopilot::overlay::ring_value_text(Some(st.stats.ram_pct)),
+                "Memory".into(),
+                TEXT1,
+                TEXT2,
+            ),
         ];
         if let Some(batt) = st.stats.battery_pct {
             let low = batt <= 20 && !st.stats.plugged;
             ring_labels.push((
-                batt.to_string(),
+                nopilot::overlay::ring_value_text(Some(batt as u32)),
                 if st.stats.charging {
                     "Charging".into()
                 } else if st.stats.plugged {
