@@ -48,7 +48,12 @@ nopilot probe
 It prints raw HID reports, parsed contact coordinates, the pad's logical
 X/Y ranges, and every key code it sees, including what your Copilot key
 actually sends. If coordinates stream and the key shows `vk=0x86`, you
-are set. If not, the probe output is exactly what a bug report needs.
+are set. The probe starts with diagnostics: volume endpoints and
+HRESULTs, a volume change-and-restore test, LCD access and supported
+brightness levels, and WMI state. If a slider moves the overlay but
+not the system, that output is exactly what a bug report needs. A red
+`!` next to a level in the overlay means the last set on that edge
+failed.
 
 ## Config
 
@@ -82,7 +87,8 @@ sensitivity = 1.0
 
 ## Limits, honestly
 
-- Brightness controls the built-in panel (LCD IOCTL). External monitors
+- Brightness controls the built-in panel (LCD IOCTL, WMI fallback).
+  External monitors
   need DDC/CI, not implemented.
 - Cursor freeze is repositioning plus swallowed clicks while armed,
   not a kernel driver. Tested on one machine so far; the probe exists
