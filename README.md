@@ -25,7 +25,8 @@ cargo build --release
 ```
 
 `install` copies NoPilot to `%LOCALAPPDATA%\NoPilot`, adds Start Menu
-and Desktop shortcuts, enables autostart at login, and launches it
+and Desktop shortcuts (so Start Search finds NoPilot as an app, with
+its icon), enables autostart at login, and launches it
 detached into the tray: no console window, closing a terminal cannot
 kill it. Double-clicking the exe also just runs it in the tray.
 Right-click the tray icon to pause, toggle autostart, check for

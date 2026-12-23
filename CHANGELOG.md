@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.2.12
+
+- Start Search shows NoPilot as an app: the Start Menu Programs
+  shortcut now carries the embedded wrench + screwdriver icon and
+  an AppUserModelID matching the running process, Explorer/Search
+  is notified on creation so it indexes immediately, and every
+  tray start self-heals the shortcut when it is missing, points at
+  a stale exe, or predates the current version (so updates fix it
+  without a manual reinstall). Searching "NoPilot" no longer
+  surfaces only the Downloads zip.
+
 ## 0.2.11
 
 - Stats kept simple: compact overlay unchanged (CPU, Memory,
