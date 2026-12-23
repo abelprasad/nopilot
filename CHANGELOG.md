@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.16
+
+- Overlay back to simple: two thin flat sliders (orange
+  brightness, blue volume), compact stats with the colorful
+  CPU/Memory/Battery rings kept, WiFi line under. The 0.2.14
+  slabs and hero number are gone (hero clipped at the card top,
+  slabs read garish on the real screen). Window is 300x204 and
+  now scales with display DPI so text cannot clip. Stutter fix
+  (60fps coalescing, cached fonts/DIB/endpoints) and Start
+  Search shortcut unchanged. Design: Opus 5.6 brainstorm plus
+  separate Opus review.
+
 ## 0.2.15
 
 - Slider stutter fix, frame path: redraws coalesce to 60fps
