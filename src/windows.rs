@@ -272,6 +272,23 @@ extern "system" {
     fn GetConsoleWindow() -> HWND;
     fn MessageBoxW(h: HWND, text: *const u16, caption: *const u16, ty: u32) -> i32;
     fn PostMessageW(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> BOOL;
+    fn SendMessageTimeoutW(
+        h: HWND,
+        m: u32,
+        w: WPARAM,
+        l: LPARAM,
+        flags: u32,
+        timeout: u32,
+        result: *mut usize,
+    ) -> LRESULT;
+    fn FindWindowW(class: *const u16, name: *const u16) -> HWND;
+    fn SetTimer(h: HWND, id: usize, ms: u32, proc: *mut c_void) -> usize;
+    fn KillTimer(h: HWND, id: usize) -> BOOL;
+    fn OpenClipboard(h: HWND) -> BOOL;
+    fn EmptyClipboard() -> BOOL;
+    fn SetClipboardData(format: u32, mem: HANDLE) -> HANDLE;
+    fn CloseClipboard() -> BOOL;
+    fn GetDpiForWindow(h: HWND) -> u32;
 }
 
 #[link(name = "gdi32")]
@@ -282,6 +299,27 @@ extern "system" {
     fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
     fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
     fn TextOutW(hdc: *mut c_void, x: i32, y: i32, s: *const u16, n: i32) -> BOOL;
+    fn CreateFontW(
+        h: i32,
+        w: i32,
+        esc: i32,
+        orient: i32,
+        weight: i32,
+        italic: u32,
+        underline: u32,
+        strike: u32,
+        charset: u32,
+        out_prec: u32,
+        clip_prec: u32,
+        quality: u32,
+        pitch_family: u32,
+        face: *const u16,
+    ) -> *mut c_void;
+    fn SelectObject(hdc: *mut c_void, obj: *mut c_void) -> *mut c_void;
+    fn RoundRect(hdc: *mut c_void, l: i32, t: i32, r: i32, b: i32, ew: i32, eh: i32) -> BOOL;
+    fn CreatePen(style: i32, width: i32, color: u32) -> *mut c_void;
+    fn GetStockObject(which: i32) -> *mut c_void;
+    fn SetTextAlign(hdc: *mut c_void, mode: u32) -> u32;
 }
 
 #[link(name = "kernel32")]
@@ -314,6 +352,10 @@ extern "system" {
     fn AllocConsole() -> BOOL;
     fn SetStdHandle(which: i32, h: HANDLE) -> BOOL;
     fn Sleep(ms: u32);
+    fn GlobalAlloc(flags: u32, bytes: usize) -> HANDLE;
+    fn GlobalLock(mem: HANDLE) -> *mut c_void;
+    fn GlobalUnlock(mem: HANDLE) -> BOOL;
+    fn GlobalFree(mem: HANDLE) -> HANDLE;
     fn CreateProcessW(
         app: *const u16,
         cmd: *mut u16,
@@ -395,6 +437,7 @@ extern "system" {
         out: *mut *mut c_void,
     ) -> i32;
     fn CoTaskMemFree(p: *mut c_void);
+    fn PropVariantClear(v: *mut u8) -> i32;
     fn CoSetProxyBlanket(
         proxy: *mut c_void,
         authn_svc: u32,
@@ -412,6 +455,11 @@ extern "system" {
     fn SysAllocString(s: *const u16) -> *mut u16;
     fn SysFreeString(s: *mut u16);
     fn VariantClear(v: *mut Variant) -> i32;
+}
+
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmSetWindowAttribute(h: HWND, attr: u32, val: *const c_void, size: u32) -> i32;
 }
 
 #[link(name = "advapi32")]
@@ -467,6 +515,10 @@ fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> [u8; 16] {
 const E_RENDER: u32 = 0;
 const E_CONSOLE: u32 = 0;
 const E_MULTIMEDIA: u32 = 1;
+/// CLSCTX_ALL. Microsoft's Core Audio samples activate with this; a
+/// narrower context can fail Activate on some builds, which reads as
+/// "overlay moves, volume does not".
+const CLSCTX_ALL: u32 = 0x17;
 
 unsafe fn com_call(obj: *mut c_void, index: usize) -> *mut c_void {
     let vtbl = *(obj as *const *const *mut c_void);
@@ -494,6 +546,54 @@ struct VolDiag {
     level: Option<f32>,
     muted: Option<bool>,
     device_id: String,
+    friendly_name: String,
+    step: Option<(u32, u32)>,
+}
+
+/// PKEY_Device_FriendlyName via IPropertyStore, so probe/selftest can
+/// say "Speakers (Realtek...)" instead of an opaque endpoint GUID.
+/// Empty string on any failure; diagnostics only, never fatal.
+unsafe fn device_friendly_name(device: *mut c_void) -> String {
+    // IMMDevice::OpenPropertyStore(STGM_READ=0, &store) vtable 4
+    type OpenStore = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+    let f: OpenStore = std::mem::transmute(com_call(device, 4));
+    let mut store: *mut c_void = null_mut();
+    if f(device, 0, &mut store) < 0 || store.is_null() {
+        return String::new();
+    }
+    // PROPERTYKEY { fmtid, pid }; PKEY_Device_FriendlyName pid 14.
+    let fmtid = guid(
+        0xA45C254E,
+        0xDF1C,
+        0x4EFD,
+        [0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0],
+    );
+    let mut key = [0u8; 20];
+    key[0..16].copy_from_slice(&fmtid);
+    key[16..20].copy_from_slice(&14u32.to_le_bytes());
+    // IPropertyStore::GetValue(&key, &PROPVARIANT) vtable 5.
+    // PROPVARIANT is 24 bytes: vt u16 at 0, value pointer at 8.
+    type GetValue = unsafe extern "system" fn(*mut c_void, *const u8, *mut u8) -> i32;
+    let f: GetValue = std::mem::transmute(com_call(store, 5));
+    let mut variant = [0u8; 24];
+    let mut name = String::new();
+    if f(store, key.as_ptr(), variant.as_mut_ptr()) >= 0 {
+        let vt = u16::from_le_bytes([variant[0], variant[1]]);
+        if vt == 31 {
+            // VT_LPWSTR
+            let ptr = usize::from_le_bytes(variant[8..16].try_into().unwrap()) as *const u16;
+            if !ptr.is_null() {
+                let mut len = 0usize;
+                while *ptr.add(len) != 0 && len < 256 {
+                    len += 1;
+                }
+                name = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+            }
+        }
+        PropVariantClear(variant.as_mut_ptr());
+    }
+    release(store);
+    name
 }
 
 unsafe fn endpoint_volume(role: u32, diag: &mut VolDiag) -> *mut c_void {
@@ -518,7 +618,7 @@ unsafe fn endpoint_volume(role: u32, diag: &mut VolDiag) -> *mut c_void {
     );
     diag.role = role;
     let mut enumerator: *mut c_void = null_mut();
-    diag.hr_create = CoCreateInstance(&clsid, null_mut(), 1, &iid_enum, &mut enumerator);
+    diag.hr_create = CoCreateInstance(&clsid, null_mut(), CLSCTX_ALL, &iid_enum, &mut enumerator);
     if diag.hr_create < 0 {
         return null_mut();
     }
@@ -544,6 +644,7 @@ unsafe fn endpoint_volume(role: u32, diag: &mut VolDiag) -> *mut c_void {
         diag.device_id = String::from_utf16_lossy(std::slice::from_raw_parts(id, len));
         CoTaskMemFree(id as *mut c_void);
     }
+    diag.friendly_name = device_friendly_name(device);
     // IMMDevice::Activate(iid, clsctx, params, &obj) vtable 3
     type Activate = unsafe extern "system" fn(
         *mut c_void,
@@ -554,7 +655,7 @@ unsafe fn endpoint_volume(role: u32, diag: &mut VolDiag) -> *mut c_void {
     ) -> i32;
     let f: Activate = std::mem::transmute(com_call(device, 3));
     let mut vol: *mut c_void = null_mut();
-    diag.hr_activate = f(device, &iid_vol, 1, null_mut(), &mut vol);
+    diag.hr_activate = f(device, &iid_vol, CLSCTX_ALL, null_mut(), &mut vol);
     release(device);
     if diag.hr_activate < 0 {
         return null_mut();
@@ -584,6 +685,12 @@ fn volume_probe(role: u32) -> VolDiag {
         if diag.hr_mute >= 0 {
             diag.muted = Some(muted != 0);
         }
+        type StepInfo = unsafe extern "system" fn(*mut c_void, *mut u32, *mut u32) -> i32;
+        let f: StepInfo = std::mem::transmute(com_call(vol, 16));
+        let (mut step, mut steps) = (0u32, 0u32);
+        if f(vol, &mut step, &mut steps) >= 0 {
+            diag.step = Some((step, steps));
+        }
         release(vol);
     }
     diag
@@ -593,17 +700,19 @@ fn volume_get() -> Option<f32> {
     volume_probe(E_MULTIMEDIA).level
 }
 
-/// Set master volume on the eMultimedia endpoint, verified by readback.
-/// Some drivers accept SetMasterVolumeLevelScalar and ignore it; when the
-/// readback does not move, fall back to VolumeStepUp/Down, which drives
-/// the same hardware steps the Windows slider uses. Returns the HRESULT
-/// of the failing step so callers can surface it. Unmutes first: a slider
-/// that moves while muted looks broken.
-fn volume_set(level: f32) -> i32 {
+/// Set master volume on one role's endpoint, verified by readback.
+/// Some drivers accept SetMasterVolumeLevelScalar and ignore it; when
+/// the readback does not move, fall back to VolumeStepUp/Down, which
+/// drives the same hardware steps the Windows slider uses. Returns the
+/// HRESULT of the failing step so callers can surface it. Unmutes
+/// first (best effort: SetMute returns S_FALSE=1 when already
+/// unmuted, which is success, never an error): a slider that moves
+/// while muted looks broken.
+fn volume_set_role(role: u32, level: f32) -> i32 {
     let target = level.clamp(0.0, 1.0);
     let mut diag = VolDiag::default();
     unsafe {
-        let vol = endpoint_volume(E_MULTIMEDIA, &mut diag);
+        let vol = endpoint_volume(role, &mut diag);
         if vol.is_null() {
             return [diag.hr_create, diag.hr_default, diag.hr_activate]
                 .into_iter()
@@ -617,9 +726,9 @@ fn volume_set(level: f32) -> i32 {
         // GetVolumeStepInfo vtable 16: current step, total steps.
         // Tolerance for readback: half a hardware step, at least 2%.
         type StepInfo = unsafe extern "system" fn(*mut c_void, *mut u32, *mut u32) -> i32;
-        let f: StepInfo = std::mem::transmute(com_call(vol, 16));
+        let step_info: StepInfo = std::mem::transmute(com_call(vol, 16));
         let (mut step, mut step_count) = (0u32, 0u32);
-        let hr_info = f(vol, &mut step, &mut step_count);
+        let hr_info = step_info(vol, &mut step, &mut step_count);
         let tolerance = if hr_info >= 0 && step_count > 1 {
             (0.6 / (step_count - 1) as f32).max(0.02)
         } else {
@@ -652,12 +761,12 @@ fn volume_set(level: f32) -> i32 {
             let mut current = step as i32;
             // Re-read step after the scalar attempt; it may have moved.
             let (mut s2, mut c2) = (0u32, 0u32);
-            let f: StepInfo = std::mem::transmute(com_call(vol, 16));
-            if f(vol, &mut s2, &mut c2) >= 0 {
+            if step_info(vol, &mut s2, &mut c2) >= 0 {
                 current = s2 as i32;
             }
             let mut guard = 0;
             while current != want_step && guard < 256 {
+                let before = current;
                 let hr = if want_step > current {
                     up(vol, null())
                 } else {
@@ -667,7 +776,18 @@ fn volume_set(level: f32) -> i32 {
                     release(vol);
                     return hr;
                 }
-                current += if want_step > current { 1 } else { -1 };
+                // Confirm the index actually moved; a driver that
+                // accepts steps and ignores them must not loop or
+                // report success.
+                let (mut s3, mut c3) = (0u32, 0u32);
+                if step_info(vol, &mut s3, &mut c3) >= 0 {
+                    current = s3 as i32;
+                    if current == before {
+                        break;
+                    }
+                } else {
+                    current += if want_step > current { 1 } else { -1 };
+                }
                 guard += 1;
             }
             let mut readback = -1f32;
@@ -678,9 +798,99 @@ fn volume_set(level: f32) -> i32 {
         }
         release(vol);
         // Set accepted but readback never moved: report E_FAIL so the
-        // overlay marks the edge instead of pretending it worked.
+        // caller tries the next strategy instead of pretending.
         0x8000_4005u32 as i32
     }
+}
+
+const WM_APPCOMMAND: u32 = 0x0319;
+const APPCOMMAND_VOLUME_DOWN: isize = 9;
+const APPCOMMAND_VOLUME_UP: isize = 10;
+
+/// Last-resort volume move: WM_APPCOMMAND to the shell tray window,
+/// the same command media keys produce, without SendInput (the
+/// Copilot chord leaves Win+Shift physically held, which can change
+/// how injected VK_VOLUME keys are handled; APPCOMMAND has no such
+/// problem). Each command moves about 2 points and shows the Windows
+/// flyout, so this only runs when endpoint writes already failed.
+/// Press count is computed from the current readback and capped, so
+/// a wrong-device readback can never run the volume to an extreme.
+/// Returns true when a role readback lands near the target.
+fn volume_appcommand(target: f32) -> bool {
+    let current = match volume_probe(E_MULTIMEDIA)
+        .level
+        .or_else(|| volume_probe(E_CONSOLE).level)
+    {
+        Some(v) => v,
+        None => return false, // no readback, no blind presses
+    };
+    let delta = target - current;
+    if delta.abs() <= 0.02 {
+        return true;
+    }
+    let presses = ((delta.abs() / 0.02).round() as i32).clamp(1, 50);
+    let cmd = if delta > 0.0 {
+        APPCOMMAND_VOLUME_UP
+    } else {
+        APPCOMMAND_VOLUME_DOWN
+    };
+    unsafe {
+        let tray = FindWindowW(wide("Shell_TrayWnd").as_ptr(), null());
+        if tray.is_null() {
+            return false;
+        }
+        for _ in 0..presses {
+            let mut result = 0usize;
+            // SMTO_ABORTIFHUNG = 2; 100 ms cap so a hung shell can
+            // never stall the hook thread.
+            SendMessageTimeoutW(
+                tray,
+                WM_APPCOMMAND,
+                tray as usize,
+                cmd << 16,
+                2,
+                100,
+                &mut result,
+            );
+        }
+        Sleep(50);
+    }
+    [E_MULTIMEDIA, E_CONSOLE].iter().any(|&role| {
+        volume_probe(role)
+            .level
+            .is_some_and(|v| (v - target).abs() <= 0.03)
+    })
+}
+
+/// Full volume chain, cheapest first, every step verified by
+/// readback: scalar+steps on eMultimedia, same on eConsole when it
+/// is a different device (role defaults can diverge, and the Windows
+/// flyout follows the console device), one reacquire-and-retry for a
+/// just-invalidated endpoint, then shell APPCOMMAND. Returns 0 only
+/// when a readback proves the level moved; otherwise the last
+/// HRESULT, and the overlay snaps back to the real level.
+fn volume_set(level: f32) -> i32 {
+    let hr = volume_set_role(E_MULTIMEDIA, level);
+    if hr >= 0 {
+        return 0;
+    }
+    let multi = volume_probe(E_MULTIMEDIA);
+    let console = volume_probe(E_CONSOLE);
+    if !console.device_id.is_empty()
+        && console.device_id != multi.device_id
+        && volume_set_role(E_CONSOLE, level) >= 0
+    {
+        return 0;
+    }
+    // Endpoint may have been invalidated mid-gesture (sleep, BT
+    // switch): reacquire once before giving up on COM.
+    if volume_set_role(E_MULTIMEDIA, level) >= 0 {
+        return 0;
+    }
+    if volume_appcommand(level.clamp(0.0, 1.0)) {
+        return 0;
+    }
+    hr
 }
 
 /// Probe: every active render endpoint with level/mute, so a default
@@ -706,7 +916,7 @@ fn probe_audio_endpoints() {
             [0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A],
         );
         let mut enumerator: *mut c_void = null_mut();
-        if CoCreateInstance(&clsid, null_mut(), 1, &iid_enum, &mut enumerator) < 0 {
+        if CoCreateInstance(&clsid, null_mut(), CLSCTX_ALL, &iid_enum, &mut enumerator) < 0 {
             println!("audio endpoints: enumerator create failed");
             return;
         }
@@ -756,7 +966,7 @@ fn probe_audio_endpoints() {
             ) -> i32;
             let f: Activate = std::mem::transmute(com_call(device, 3));
             let mut vol: *mut c_void = null_mut();
-            let hr = f(device, &iid_vol, 1, null_mut(), &mut vol);
+            let hr = f(device, &iid_vol, CLSCTX_ALL, null_mut(), &mut vol);
             let mut level_text = format!("activate hr=0x{:08X}", hr as u32);
             if hr >= 0 {
                 type Get = unsafe extern "system" fn(*mut c_void, *mut f32) -> i32;
@@ -773,7 +983,8 @@ fn probe_audio_endpoints() {
                 }
                 release(vol);
             }
-            println!("  [{i}] {level_text} {id_text}");
+            let name = device_friendly_name(device);
+            println!("  [{i}] {level_text} {name} {id_text}");
             release(device);
         }
         release(collection);
@@ -1302,6 +1513,182 @@ fn brightness_set(level: f32) -> Result<(), String> {
     }
 }
 
+/// Copy text to the clipboard as CF_UNICODETEXT. Easy paste beats
+/// asking anyone to screenshot a terminal.
+fn copy_to_clipboard(text: &str) -> bool {
+    unsafe {
+        if OpenClipboard(null_mut()) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let wide_text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        let bytes = wide_text.len() * 2;
+        let mem = GlobalAlloc(0x0002, bytes); // GMEM_MOVEABLE
+        if mem.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let dst = GlobalLock(mem) as *mut u16;
+        if dst.is_null() {
+            GlobalFree(mem);
+            CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide_text.as_ptr(), dst, wide_text.len());
+        GlobalUnlock(mem);
+        let ok = !SetClipboardData(13, mem).is_null(); // CF_UNICODETEXT
+        if !ok {
+            GlobalFree(mem);
+        }
+        CloseClipboard();
+        ok
+    }
+}
+
+fn appdata_file(name: &str) -> std::path::PathBuf {
+    let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
+    std::path::PathBuf::from(base).join("nopilot").join(name)
+}
+
+/// Record a failed volume set with both roles' readbacks, so the
+/// failure is diagnosable after the fact without rerunning anything.
+fn log_volume_failure(target: f32, hr: i32) {
+    let mut text = format!(
+        "NoPilot volume set failed\ntarget {:.0}% hr=0x{:08X}\n",
+        target * 100.0,
+        hr as u32
+    );
+    for (label, role) in [("multimedia", E_MULTIMEDIA), ("console", E_CONSOLE)] {
+        let d = volume_probe(role);
+        text += &format!(
+            "{label}: level={:?} muted={:?} step={:?} name={} device={} create=0x{:08X} default=0x{:08X} activate=0x{:08X} get=0x{:08X}\n",
+            d.level.map(|v| format!("{:.0}%", v * 100.0)),
+            d.muted,
+            d.step,
+            d.friendly_name,
+            d.device_id,
+            d.hr_create as u32,
+            d.hr_default as u32,
+            d.hr_activate as u32,
+            d.hr_get as u32,
+        );
+    }
+    text += "Run: nopilot selftest (copies a full report to the clipboard)\n";
+    let path = appdata_file("last-volume-error.txt");
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, text);
+}
+
+/// `nopilot selftest`: one pasteable report. Exercises the real set
+/// path on both roles (change, readback, restore), names every
+/// endpoint, prints every HRESULT, copies itself to the clipboard
+/// and saves to %APPDATA%\\nopilot\\selftest.txt.
+pub fn selftest() -> i32 {
+    unsafe { CoInitializeEx(null_mut(), 2) };
+    let mut out = String::new();
+    out += &format!("NoPilot {} selftest\n", env!("CARGO_PKG_VERSION"));
+    let mut all_ok = true;
+    for (label, role) in [("multimedia", E_MULTIMEDIA), ("console", E_CONSOLE)] {
+        let d = volume_probe(role);
+        out += &format!(
+            "volume {label}: name={} level={:?} muted={:?} step={:?}\n  create=0x{:08X} default=0x{:08X} activate=0x{:08X} get=0x{:08X} device={}\n",
+            if d.friendly_name.is_empty() { "(unknown)" } else { &d.friendly_name },
+            d.level.map(|v| format!("{:.0}%", v * 100.0)),
+            d.muted,
+            d.step,
+            d.hr_create as u32,
+            d.hr_default as u32,
+            d.hr_activate as u32,
+            d.hr_get as u32,
+            if d.device_id.is_empty() { "(none)" } else { &d.device_id },
+        );
+        if let Some(level) = d.level {
+            let test = if level <= 0.9 {
+                level + 0.1
+            } else {
+                level - 0.1
+            };
+            let hr = volume_set_role(role, test);
+            let readback = volume_probe(role).level;
+            let moved = readback.is_some_and(|v| (v - test).abs() <= 0.03);
+            all_ok &= hr >= 0 && moved;
+            out += &format!(
+                "  set test {:.0}% -> {:.0}%: hr=0x{:08X} readback={:?} {}\n",
+                level * 100.0,
+                test * 100.0,
+                hr as u32,
+                readback.map(|v| format!("{:.0}%", v * 100.0)),
+                if moved { "OK" } else { "FAILED" },
+            );
+            let hr = volume_set_role(role, level);
+            out += &format!(
+                "  restore {:.0}%: hr=0x{:08X} readback={:?}\n",
+                level * 100.0,
+                hr as u32,
+                volume_probe(role)
+                    .level
+                    .map(|v| format!("{:.0}%", v * 100.0)),
+            );
+        } else {
+            all_ok = false;
+            out += "  no level readback: endpoint unavailable\n";
+        }
+    }
+    // Full chain exactly as the slider calls it.
+    if let Some(level) = volume_get() {
+        let test = if level <= 0.9 {
+            level + 0.1
+        } else {
+            level - 0.1
+        };
+        let hr = volume_set(test);
+        let readback = volume_get();
+        let moved = readback.is_some_and(|v| (v - test).abs() <= 0.03);
+        all_ok &= hr >= 0 && moved;
+        out += &format!(
+            "volume chain test {:.0}% -> {:.0}%: hr=0x{:08X} readback={:?} {}\n",
+            level * 100.0,
+            test * 100.0,
+            hr as u32,
+            readback.map(|v| format!("{:.0}%", v * 100.0)),
+            if moved { "OK" } else { "FAILED" },
+        );
+        volume_set(level);
+        out += &format!(
+            "volume chain restore {:.0}%: readback={:?}\n",
+            level * 100.0,
+            volume_get().map(|v| format!("{:.0}%", v * 100.0)),
+        );
+    }
+    match brightness_get() {
+        Some(v) => out += &format!("brightness current: {:.0}%\n", v * 100.0),
+        None => out += "brightness current: unavailable\n",
+    }
+    out += if all_ok {
+        "RESULT: OK\n"
+    } else {
+        "RESULT: FAILED (paste this whole report)\n"
+    };
+    print!("{out}");
+    let path = appdata_file("selftest.txt");
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&path, &out);
+    if copy_to_clipboard(&out) {
+        println!("Copied to clipboard. Also saved to {}", path.display());
+    } else {
+        println!("Saved to {} (clipboard copy failed)", path.display());
+    }
+    if all_ok {
+        0
+    } else {
+        1
+    }
+}
+
 /// Probe diagnostics: every step's HRESULT/error, both volume roles,
 /// LCD access mode, supported levels, WMI current, plus a same-value
 /// set roundtrip on each path so "overlay moves, nothing changes"
@@ -1311,13 +1698,19 @@ fn probe_diagnostics() {
     for (label, role) in [("console", E_CONSOLE), ("multimedia", E_MULTIMEDIA)] {
         let d = volume_probe(role);
         println!(
-            "volume {label}: create=0x{:08X} default=0x{:08X} activate=0x{:08X} get=0x{:08X} level={:?} muted={:?} device={}",
+            "volume {label}: create=0x{:08X} default=0x{:08X} activate=0x{:08X} get=0x{:08X} level={:?} muted={:?} step={:?} name={} device={}",
             d.hr_create as u32,
             d.hr_default as u32,
             d.hr_activate as u32,
             d.hr_get as u32,
             d.level.map(|v| format!("{:.0}%", v * 100.0)),
             d.muted,
+            d.step,
+            if d.friendly_name.is_empty() {
+                "(unknown)"
+            } else {
+                &d.friendly_name
+            },
             if d.device_id.is_empty() { "(none)" } else { &d.device_id }
         );
     }
@@ -1392,6 +1785,10 @@ struct State {
     // True when the last set on that edge failed; overlay shows "!".
     brightness_failed: bool,
     volume_failed: bool,
+    // Edge being slid right now, for overlay emphasis. None = armed idle.
+    active_edge: Option<Edge>,
+    // Overlay fade-out step after disarm; 0 = not fading.
+    fade_step: u8,
     // Cached WMI connection for the brightness fallback.
     wmi_services: *mut c_void,
     wmi_method_class: *mut c_void,
@@ -1415,6 +1812,12 @@ fn apply(effect: Effect) {
     match effect {
         Effect::None => {}
         Effect::Armed => unsafe {
+            st.fade_step = 0;
+            st.active_edge = None;
+            if !st.overlay.is_null() {
+                KillTimer(st.overlay, 1);
+                SetLayeredWindowAttributes(st.overlay, 0, 242, LWA_ALPHA);
+            }
             GetCursorPos(&mut st.saved_cursor);
             st.brightness = brightness_get().unwrap_or(st.brightness);
             st.volume = volume_get().unwrap_or(st.volume);
@@ -1426,26 +1829,51 @@ fn apply(effect: Effect) {
             }
         },
         Effect::Disarmed => unsafe {
+            st.active_edge = None;
+            // Hold, then fade: timer runs only during the fade, so
+            // idle cost stays zero.
             if !st.overlay.is_null() {
-                ShowWindow(st.overlay, SW_HIDE);
+                st.fade_step = 1;
+                SetTimer(st.overlay, 1, 450, null_mut());
             }
             SetCursorPos(st.saved_cursor.x, st.saved_cursor.y);
         },
         Effect::SetLevel(edge, level) => {
+            st.active_edge = Some(edge);
             let pct = (level.clamp(0.0, 1.0) * 100.0).round() as i32;
             match edge {
                 Edge::Brightness => {
                     st.brightness = level;
                     if pct != st.sent_brightness_pct {
-                        st.sent_brightness_pct = pct;
                         st.brightness_failed = brightness_set(level).is_err();
+                        if st.brightness_failed {
+                            if let Some(real) = brightness_get() {
+                                st.brightness = real;
+                            }
+                            st.sent_brightness_pct = -1;
+                        } else {
+                            st.sent_brightness_pct = pct;
+                        }
                     }
                 }
                 Edge::Volume => {
                     st.volume = level;
                     if pct != st.sent_volume_pct {
-                        st.sent_volume_pct = pct;
-                        st.volume_failed = volume_set(level) < 0;
+                        let hr = volume_set(level);
+                        st.volume_failed = hr < 0;
+                        if st.volume_failed {
+                            // Never show a level that did not happen:
+                            // snap back to the real readback, log the
+                            // failure, and let the next slide retry
+                            // instead of skipping this percent.
+                            log_volume_failure(level, hr);
+                            if let Some(real) = volume_get() {
+                                st.volume = real;
+                            }
+                            st.sent_volume_pct = -1;
+                        } else {
+                            st.sent_volume_pct = pct;
+                        }
                     }
                 }
             }
@@ -1658,7 +2086,39 @@ fn handle_raw_input(l: LPARAM) {
 
 // ---------- overlay ----------
 
+const WM_TIMER: u32 = 0x0113;
+const WM_ERASEBKGND: u32 = 0x0014;
+
+/// Normal flyout overlay, Opus-reviewed spec, raw GDI only: 280x84,
+/// Segoe UI, rounded bars, active row emphasized, failure shows
+/// "Failed" with the bar at the last confirmed level. No bitmaps
+/// kept, fonts created per paint and freed, alpha fade on release
+/// via a timer that exists only while fading.
 unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if m == WM_ERASEBKGND {
+        return 1;
+    }
+    if m == WM_TIMER {
+        let st = state();
+        if st.machine.armed {
+            KillTimer(h, 1);
+            st.fade_step = 0;
+            return 0;
+        }
+        // Step 1 is the 450 ms hold; then 6 fade steps at 16 ms.
+        st.fade_step += 1;
+        if st.fade_step > 7 {
+            KillTimer(h, 1);
+            st.fade_step = 0;
+            ShowWindow(h, SW_HIDE);
+            SetLayeredWindowAttributes(h, 0, 242, LWA_ALPHA);
+        } else {
+            SetTimer(h, 1, 16, null_mut());
+            let alpha = 242u16.saturating_sub((st.fade_step as u16 - 1) * 40) as u8;
+            SetLayeredWindowAttributes(h, 0, alpha, LWA_ALPHA);
+        }
+        return 0;
+    }
     if m == WM_PAINT {
         let mut ps = PAINTSTRUCT {
             hdc: null_mut(),
@@ -1670,50 +2130,142 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
         };
         let hdc = BeginPaint(h, &mut ps);
         let st = state();
-        let bg = CreateSolidBrush(0x0014_1414);
+        let dpi = {
+            let d = GetDpiForWindow(h);
+            if d == 0 {
+                96
+            } else {
+                d
+            }
+        };
+        let scale = |v: i32| v * dpi as i32 / 96;
+        // Background #202020 (COLORREF is 0x00BBGGRR).
+        let bg = CreateSolidBrush(0x0020_2020);
         let full = RECT {
             left: 0,
             top: 0,
-            right: 260,
-            bottom: 64,
+            right: scale(280),
+            bottom: scale(84),
         };
         FillRect(hdc, &full, bg);
         DeleteObject(bg);
-        for (i, (label, level, failed)) in [
-            ("BRI", st.brightness, st.brightness_failed),
-            ("VOL", st.volume, st.volume_failed),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let y = 10 + i as i32 * 26;
-            SetBkMode(hdc, 1); // TRANSPARENT
-            SetTextColor(hdc, if *failed { 0x003A_4AE0 } else { 0x00F2_F2F2 });
-            let mark = if *failed { "!" } else { "" };
-            let text = wide(&format!(
-                "{label} {:3}%{mark}",
-                (level * 100.0).round() as i32
-            ));
-            TextOutW(hdc, 12, y, text.as_ptr(), text.len() as i32 - 1);
-            let track = RECT {
-                left: 76,
-                top: y + 3,
-                right: 248,
-                bottom: y + 13,
-            };
-            let brush = CreateSolidBrush(0x0033_3333);
-            FillRect(hdc, &track, brush);
-            DeleteObject(brush);
-            let fill = RECT {
-                left: 76,
-                top: y + 3,
-                right: 76 + ((248 - 76) as f32 * level.clamp(0.0, 1.0)) as i32,
-                bottom: y + 13,
-            };
-            let brush = CreateSolidBrush(0x00E0_B341); // amber, BGR
-            FillRect(hdc, &fill, brush);
-            DeleteObject(brush);
+        SetBkMode(hdc, 1); // TRANSPARENT
+        let face = wide("Segoe UI");
+        // CLEARTYPE_QUALITY=5, DEFAULT_CHARSET=1
+        let font_label = CreateFontW(
+            -scale(14),
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            face.as_ptr(),
+        );
+        let font_value = CreateFontW(
+            -scale(14),
+            0,
+            0,
+            0,
+            600,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            face.as_ptr(),
+        );
+        let rows = [
+            (
+                "Brightness",
+                st.brightness,
+                st.brightness_failed,
+                Edge::Brightness,
+                0x0047_C2FF, // #FFC247 amber
+            ),
+            (
+                "Volume",
+                st.volume,
+                st.volume_failed,
+                Edge::Volume,
+                0x00FF_CD60, // #60CDFF blue
+            ),
+        ];
+        for (i, (label, level, failed, edge, accent)) in rows.iter().enumerate() {
+            let y = scale(12 + i as i32 * 32);
+            let active = st.active_edge == Some(*edge);
+            let idle = st.active_edge.is_some() && !active;
+            // Label
+            SelectObject(hdc, font_label);
+            SetTextAlign(hdc, 0); // TA_LEFT
+            SetTextColor(hdc, if idle { 0x009A_9A9A } else { 0x00FF_FFFF });
+            let text = wide(label);
+            TextOutW(hdc, scale(16), y, text.as_ptr(), text.len() as i32 - 1);
+            // Bar: rounded track + fill, taller on the active row.
+            let bar_h = scale(if active { 6 } else { 4 });
+            let bar_y = y + scale(8) - bar_h / 2;
+            let (bar_l, bar_r) = (scale(104), scale(212));
+            let null_pen = GetStockObject(8); // NULL_PEN
+            let old_pen = SelectObject(hdc, null_pen);
+            let track = CreateSolidBrush(0x0045_4545);
+            let old_brush = SelectObject(hdc, track);
+            RoundRect(
+                hdc,
+                bar_l,
+                bar_y,
+                bar_r + 1,
+                bar_y + bar_h + 1,
+                bar_h,
+                bar_h,
+            );
+            SelectObject(hdc, old_brush);
+            DeleteObject(track);
+            let fill_w = ((bar_r - bar_l) as f32 * level.clamp(0.0, 1.0)) as i32;
+            if fill_w > 0 {
+                let color = if *failed || idle {
+                    0x007A_7A7A
+                } else {
+                    *accent
+                };
+                let fill = CreateSolidBrush(color);
+                let old_brush = SelectObject(hdc, fill);
+                RoundRect(
+                    hdc,
+                    bar_l,
+                    bar_y,
+                    bar_l + fill_w.max(bar_h) + 1,
+                    bar_y + bar_h + 1,
+                    bar_h,
+                    bar_h,
+                );
+                SelectObject(hdc, old_brush);
+                DeleteObject(fill);
+            }
+            SelectObject(hdc, old_pen);
+            // Value, right aligned; failure replaces the number.
+            SelectObject(hdc, font_value);
+            SetTextAlign(hdc, 2); // TA_RIGHT
+            if *failed {
+                SetTextColor(hdc, 0x00A4_99FF); // #FF99A4
+                let text = wide("Failed");
+                TextOutW(hdc, scale(264), y, text.as_ptr(), text.len() as i32 - 1);
+            } else {
+                SetTextColor(hdc, if idle { 0x009A_9A9A } else { 0x00FF_FFFF });
+                let text = wide(&format!("{}%", (level * 100.0).round() as i32));
+                TextOutW(hdc, scale(264), y, text.as_ptr(), text.len() as i32 - 1);
+            }
         }
+        DeleteObject(font_label);
+        DeleteObject(font_value);
         EndPaint(h, &ps);
         return 0;
     }
@@ -1730,7 +2282,14 @@ fn tray(hwnd: HWND, add: bool) {
         data.uID = 1;
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         data.uCallbackMessage = WM_TRAY;
-        data.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
+        // Embedded Keycap Buddy icon (resource 1); fall back to the
+        // stock icon when the build had no resource compiler.
+        let icon = LoadIconW(GetModuleHandleW(null()), 1);
+        data.hIcon = if icon.is_null() {
+            LoadIconW(null_mut(), IDI_APPLICATION)
+        } else {
+            icon
+        };
         for (i, c) in "NoPilot: hold Copilot, slide edges"
             .encode_utf16()
             .enumerate()
@@ -1813,6 +2372,7 @@ fn tray_menu(hwnd: HWND) {
             .as_ptr(),
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, 6, wide("Copy self-test report").as_ptr());
         AppendMenuW(menu, MF_STRING, 4, wide("Check for updates").as_ptr());
         if crate::update::has_backup() {
             AppendMenuW(menu, MF_STRING, 5, wide("Rollback to previous").as_ptr());
@@ -1848,6 +2408,20 @@ fn tray_menu(hwnd: HWND) {
             3 => {
                 tray(hwnd, false);
                 PostQuitMessage(0);
+            }
+            6 => {
+                let ok = selftest() == 0;
+                MessageBoxW(
+                    hwnd,
+                    wide(if ok {
+                        "Self-test OK. Report copied to clipboard."
+                    } else {
+                        "Self-test FAILED. Report copied to clipboard, paste it."
+                    })
+                    .as_ptr(),
+                    wide("NoPilot").as_ptr(),
+                    0,
+                );
             }
             4 => crate::update::tray_check(hwnd as usize),
             5 => crate::update::tray_rollback(hwnd as usize),
@@ -1942,6 +2516,8 @@ pub fn run(probe: bool) -> i32 {
             sent_volume_pct: -1,
             brightness_failed: false,
             volume_failed: false,
+            active_edge: None,
+            fade_step: 0,
             wmi_services: null_mut(),
             wmi_method_class: null_mut(),
             wmi_path: String::new(),
@@ -2004,16 +2580,21 @@ pub fn run(probe: bool) -> i32 {
             overlay_class.as_ptr(),
             wide("NoPilot").as_ptr(),
             WS_POPUP,
-            (screen_w - 260) / 2,
+            (screen_w - 280) / 2,
             24,
-            260,
-            64,
+            280,
+            84,
             null_mut(),
             null_mut(),
             inst,
             null_mut(),
         );
-        SetLayeredWindowAttributes(overlay, 0, 235, LWA_ALPHA);
+        SetLayeredWindowAttributes(overlay, 0, 242, LWA_ALPHA);
+        // DWMWA_WINDOW_CORNER_PREFERENCE=33 (2=round), BORDER_COLOR=34.
+        let corner: u32 = 2;
+        DwmSetWindowAttribute(overlay, 33, &corner as *const u32 as *const c_void, 4);
+        let border: u32 = 0x003A_3A3A;
+        DwmSetWindowAttribute(overlay, 34, &border as *const u32 as *const c_void, 4);
         state().overlay = overlay;
 
         // Precision TouchPad: Digitizer usage page 0x0D, touchpad usage 0x05.

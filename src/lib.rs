@@ -400,6 +400,57 @@ mod tests {
     }
 
     #[test]
+    fn clutch_bottom_lift_top_drag_continues_current_level() {
+        // Drag to the bottom (level 0), lift, regrab at the top of
+        // the pad, drag down a little: level continues from 0 by the
+        // new travel only. It must not restart from the regrab
+        // position (which would jump near 1.0) or from any earlier
+        // anchor.
+        let mut m = Machine::default();
+        m.arm();
+        let at = |y: f32, tip: bool| Contact { x: 0.95, y, tip };
+        // Grab mid-pad at volume 0.3, drag to bottom: clamps to 0.
+        m.contact(at(0.5, true), (0.5, 0.3), &cfg());
+        assert_eq!(
+            m.contact(at(1.0, true), (0.5, 0.3), &cfg()),
+            Effect::SetLevel(Edge::Volume, 0.0)
+        );
+        // Lift at the bottom, regrab at the very top.
+        assert_eq!(m.contact(at(1.0, false), (0.5, 0.0), &cfg()), Effect::None);
+        assert_eq!(
+            m.contact(at(0.0, true), (0.5, 0.0), &cfg()),
+            Effect::SetLevel(Edge::Volume, 0.0),
+            "regrab at top must not jump the level"
+        );
+        // Drag down 0.1 from the top: continues from 0, clamps, no
+        // restart. Drag back up 0.2: rises to 0.1 from current.
+        assert_eq!(
+            m.contact(at(0.1, true), (0.5, 0.0), &cfg()),
+            Effect::SetLevel(Edge::Volume, 0.0)
+        );
+        match m.contact(at(0.0, true), (0.5, 0.0), &cfg()) {
+            Effect::SetLevel(Edge::Volume, v) => assert!((v - 0.1).abs() < 1e-6),
+            other => panic!("unexpected {other:?}"),
+        }
+        // Same clutch at the top clamp: lift at level 1, regrab at
+        // bottom, drag up a little stays clamped, drag down leaves
+        // 1 immediately by the travelled amount.
+        m.contact(at(0.0, false), (0.5, 1.0), &cfg());
+        assert_eq!(
+            m.contact(at(1.0, true), (0.5, 1.0), &cfg()),
+            Effect::SetLevel(Edge::Volume, 1.0)
+        );
+        assert_eq!(
+            m.contact(at(0.9, true), (0.5, 1.0), &cfg()),
+            Effect::SetLevel(Edge::Volume, 1.0)
+        );
+        match m.contact(at(1.0, true), (0.5, 1.0), &cfg()) {
+            Effect::SetLevel(Edge::Volume, v) => assert!((v - 0.9).abs() < 1e-6),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
     fn disarm_clears_slide() {
         let mut m = Machine::default();
         m.arm();

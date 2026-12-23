@@ -26,6 +26,7 @@ fn main() {
             );
             println!("  nopilot uninstall  remove shortcuts and autostart");
             println!("  nopilot probe      diagnostics, touchpad contacts, key codes");
+            println!("  nopilot selftest   volume/brightness set test, report copied to clipboard");
             println!("  nopilot update     check GitHub Releases and update if newer");
             println!("  nopilot rollback   restore the previous version kept by update");
             println!("  nopilot --help     this text");
@@ -40,6 +41,15 @@ fn main() {
             #[cfg(not(windows))]
             {
                 eprintln!("probe needs Windows: it reads Precision TouchPad HID reports.");
+                std::process::exit(1);
+            }
+        }
+        "selftest" => {
+            #[cfg(windows)]
+            std::process::exit(windows::selftest());
+            #[cfg(not(windows))]
+            {
+                eprintln!("selftest needs Windows.");
                 std::process::exit(1);
             }
         }
