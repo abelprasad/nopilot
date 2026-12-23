@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.17
+
+- Overlay color fix: the DIB copy swapped red and blue, so the
+  amber brightness bar rendered blue, the blue volume bar
+  rendered brown, and the cyan memory ring rendered yellow on
+  the real screen. The packed 0x00RRGGBB pixel already stores
+  B,G,R,X in little-endian DIB memory, so it now passes through
+  unchanged, with a regression test. Dimmed inactive bars are
+  brighter in their own hue. Spacing rebalanced: slider rows up
+  4px, hairline centered between bars and rings, ring captions
+  and WiFi line tightened. Docs overlay screenshots regenerated
+  from the rasterizer.
+
 ## 0.2.16
 
 - Overlay back to simple: two thin flat sliders (orange
