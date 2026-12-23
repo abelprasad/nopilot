@@ -44,6 +44,11 @@ const WM_MOUSEMOVE: u32 = 0x0200;
 const VK_CAPITAL: u32 = 0x14;
 const VK_ESCAPE: u32 = 0x1B;
 const VK_F23: u32 = 0x86; // Copilot key sends Win+Shift+F23
+const VK_SNAPSHOT: u32 = 0x2C; // PrintScreen
+const VK_S: u32 = 0x53;
+const VK_SHIFT: i32 = 0x10;
+const VK_LWIN: i32 = 0x5B;
+const VK_RWIN: i32 = 0x5C;
 
 const RIDEV_INPUTSINK: u32 = 0x0000_0100;
 const RID_INPUT: u32 = 0x1000_0003;
@@ -248,6 +253,7 @@ extern "system" {
     fn GetRawInputData(h: HANDLE, cmd: u32, data: *mut c_void, size: *mut u32, header: u32) -> u32;
     fn GetRawInputDeviceInfoW(dev: HANDLE, cmd: u32, data: *mut c_void, size: *mut u32) -> u32;
     fn GetCursorPos(p: *mut POINT) -> BOOL;
+    fn GetAsyncKeyState(vk: i32) -> i16;
     fn ClipCursor(rect: *const RECT) -> BOOL;
     fn DrawTextW(hdc: *mut c_void, text: *const u16, n: i32, rect: *mut RECT, format: u32) -> i32;
     fn SetCursorPos(x: i32, y: i32) -> BOOL;
@@ -2009,6 +2015,10 @@ struct State {
     // click. Recorded only while armed (or probing).
     trace: std::collections::VecDeque<String>,
     trace_seq: u64,
+    // Set when Esc or a screenshot key disarms while the arm key
+    // is still physically held: F23 auto-repeat must not re-arm
+    // (and re-freeze the cursor) until the key is released.
+    arm_suppressed: bool,
     x_range: (i32, i32),
     y_range: (i32, i32),
     kb_hook: HHOOK,
@@ -2223,17 +2233,43 @@ unsafe extern "system" fn keyboard_hook(code: i32, w: WPARAM, l: LPARAM) -> LRES
         } else {
             VK_CAPITAL
         };
+        let key_down = w == WM_KEYDOWN as usize || w == WM_SYSKEYDOWN as usize;
+        // Screenshot whitelist: PrintScreen, or Win+Shift+S.
+        // The hook never swallowed these keys, but while armed
+        // ClipCursor pins the cursor and the mouse hook swallows
+        // move/click, so Snipping Tool opened and could not
+        // select a region: the screenshot button looked dead.
+        // Disarm first (releases ClipCursor, restores cursor),
+        // suppress re-arm from F23 auto-repeat while Copilot is
+        // still held, and pass the key through untouched.
+        let win_down = GetAsyncKeyState(VK_LWIN) < 0 || GetAsyncKeyState(VK_RWIN) < 0;
+        let shift_down = GetAsyncKeyState(VK_SHIFT) < 0;
+        let screenshot = kb.vkCode == VK_SNAPSHOT || (kb.vkCode == VK_S && win_down && shift_down);
+        if screenshot && key_down && st.machine.armed {
+            st.arm_suppressed = true;
+            let e = st.machine.disarm();
+            apply(e);
+            trace_line(format!(
+                "screenshot-whitelist vk=0x{:02X} disarmed, cursor released",
+                kb.vkCode
+            ));
+            return CallNextHookEx(null_mut(), code, w, l);
+        }
         if kb.vkCode == arm_vk && !st.paused {
-            if w == WM_KEYDOWN as usize || w == WM_SYSKEYDOWN as usize {
-                let e = st.machine.arm();
-                apply(e);
+            if key_down {
+                if !st.arm_suppressed {
+                    let e = st.machine.arm();
+                    apply(e);
+                }
             } else if w == WM_KEYUP as usize || w == WM_SYSKEYUP as usize {
+                st.arm_suppressed = false;
                 let e = st.machine.disarm();
                 apply(e);
             }
             return 1; // swallow: Copilot app never opens, Caps never toggles
         }
         if kb.vkCode == VK_ESCAPE && st.machine.armed {
+            st.arm_suppressed = true;
             let e = st.machine.disarm();
             apply(e);
         }
@@ -3285,6 +3321,7 @@ pub fn run(probe: bool) -> i32 {
             finger_links: Vec::new(),
             trace: std::collections::VecDeque::new(),
             trace_seq: 0,
+            arm_suppressed: false,
             device: null_mut(),
             x_range: (0, 1000),
             y_range: (0, 1000),
