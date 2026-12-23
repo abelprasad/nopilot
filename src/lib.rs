@@ -24,7 +24,11 @@ pub struct Contact {
 pub struct Config {
     /// Fraction of pad width that counts as an edge strip (each side).
     pub edge_fraction: f32,
-    /// Slider travel multiplier. 1.0 = full pad height = full range.
+    /// Slider travel multiplier. 1.0 (default) = one full pad
+    /// height of travel changes the level by 60 points, never the
+    /// full 0..100 range: position on the pad is meaningless, only
+    /// relative travel counts, and clutching (lift, regrab, keep
+    /// sliding) is how you cover the rest.
     pub sensitivity: f32,
     /// Arm key: true = Copilot key (F23 sequence), false = hold Caps Lock.
     pub arm_copilot: bool,
@@ -93,7 +97,18 @@ pub struct Slide {
     pub edge: Edge,
     last_y: f32,
     level: f32,
+    /// Level change applied by the most recent contact (probe trace).
+    pub last_delta: f32,
 }
+
+/// One full pad height of travel at sensitivity 1.0.
+pub const FULL_PAD_TRAVEL: f32 = 0.60;
+/// Largest finger travel one contact may apply, in pad heights.
+/// Reports arrive far faster than a finger crosses a third of the
+/// pad, so anything bigger is a missed lift / regrab at the other
+/// end; capping it kills the restart jump instead of applying a
+/// near-full-pad delta in one step.
+pub const MAX_CONTACT_TRAVEL: f32 = 0.30;
 
 impl Slide {
     pub fn new(edge: Edge, contact: Contact, current_level: f32) -> Self {
@@ -101,6 +116,7 @@ impl Slide {
             edge,
             last_y: contact.y,
             level: current_level.clamp(0.0, 1.0),
+            last_delta: 0.0,
         }
     }
 
@@ -109,10 +125,15 @@ impl Slide {
         self.level
     }
 
-    /// Advance to the finger's current y. Up (smaller y) raises the level.
+    /// Advance to the finger's current y. Relative delta only:
+    /// the absolute y never maps to a level. Up (smaller y) raises
+    /// the level by the travel since the previous contact.
     pub fn update(&mut self, y: f32, cfg: &Config) -> f32 {
-        let delta = (self.last_y - y) * cfg.sensitivity;
+        let travel = (self.last_y - y).clamp(-MAX_CONTACT_TRAVEL, MAX_CONTACT_TRAVEL);
+        let delta = travel * FULL_PAD_TRAVEL * cfg.sensitivity;
+        let before = self.level;
         self.level = (self.level + delta).clamp(0.0, 1.0);
+        self.last_delta = self.level - before;
         self.last_y = y;
         self.level
     }
@@ -284,7 +305,13 @@ mod tests {
     use super::*;
 
     fn cfg() -> Config {
-        Config::default()
+        // Sensitivity scaled so one pad height = full range, keeping
+        // the arithmetic in the older tests readable. The shipped
+        // default (1.0 = 60 points per pad height) has its own test.
+        Config {
+            sensitivity: 1.0 / FULL_PAD_TRAVEL,
+            ..Config::default()
+        }
     }
 
     #[test]
@@ -563,6 +590,93 @@ mod tests {
         );
         match m.contact(at(0.1), (0.5, 1.0), &cfg()) {
             Effect::SetLevel(Edge::Volume, v) => assert!((v - 0.9).abs() < 1e-6),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn default_sensitivity_full_pad_is_sixty_points_not_absolute() {
+        // Shipped default: bottom of pad is not 0 and top is not
+        // 100. Grabbing at the bottom at level 0.2 and sliding the
+        // whole pad to the top lands at 0.8; grabbing at the top at
+        // 0.8 and sliding to the bottom lands at 0.2. Only travel
+        // counts. Steps of 0.25 pad height, like real reports.
+        let cfg = Config::default();
+        assert_eq!(cfg.sensitivity, 1.0);
+        let mut m = Machine::default();
+        m.arm();
+        let at = |y: f32| Contact {
+            x: 0.95,
+            y,
+            tip: true,
+        };
+        assert_eq!(
+            m.contact(at(1.0), (0.5, 0.2), &cfg),
+            Effect::SetLevel(Edge::Volume, 0.2),
+            "grabbing the bottom must not set level 0"
+        );
+        let mut level = 0.2;
+        for y in [0.75, 0.5, 0.25, 0.0] {
+            match m.contact(at(y), (0.5, level), &cfg) {
+                Effect::SetLevel(Edge::Volume, v) => level = v,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(
+            (level - 0.8).abs() < 1e-6,
+            "full pad up = +60 points, got {level}"
+        );
+        // Clutch: lift at the top, regrab at the bottom, keep going
+        // up another half pad: continues past 0.8 toward the clamp.
+        m.lift();
+        assert_eq!(
+            m.contact(at(1.0), (0.5, level), &cfg),
+            Effect::SetLevel(Edge::Volume, level)
+        );
+        for y in [0.75, 0.5] {
+            match m.contact(at(y), (0.5, level), &cfg) {
+                Effect::SetLevel(Edge::Volume, v) => level = v,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(level, 1.0);
+        // And down from the top at 0.8 over a full pad: 0.2, not 0.
+        m.lift();
+        m.contact(at(0.0), (0.5, 0.8), &cfg);
+        let mut level = 0.8;
+        for y in [0.25, 0.5, 0.75, 1.0] {
+            match m.contact(at(y), (0.5, level), &cfg) {
+                Effect::SetLevel(Edge::Volume, v) => level = v,
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(
+            (level - 0.2).abs() < 1e-6,
+            "full pad down = -60 points, got {level}"
+        );
+    }
+
+    #[test]
+    fn missed_lift_regrab_delta_is_capped() {
+        // Lift report lost, finger regabs at the opposite end while
+        // the old slide is still alive: one contact must not apply
+        // a near-full-pad jump.
+        let cfg = Config::default();
+        let mut m = Machine::default();
+        m.arm();
+        let at = |y: f32| Contact {
+            x: 0.95,
+            y,
+            tip: true,
+        };
+        m.contact(at(0.9), (0.5, 0.5), &cfg);
+        match m.contact(at(0.1), (0.5, 0.5), &cfg) {
+            Effect::SetLevel(Edge::Volume, v) => {
+                assert!(
+                    (v - (0.5 + MAX_CONTACT_TRAVEL * FULL_PAD_TRAVEL)).abs() < 1e-6,
+                    "delta capped, got {v}"
+                )
+            }
             other => panic!("unexpected {other:?}"),
         }
     }

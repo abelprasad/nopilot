@@ -44,6 +44,8 @@ and offers restart. While the repo is private it needs a token in
 
 1. Hold the Copilot key. A small overlay shows brightness and volume.
 2. Slide a finger along the left edge for brightness, right edge for volume.
+3. The overlay also shows CPU, RAM, battery, and WiFi; hover the
+   top-center of the pad for the detailed stats bezel.
    Control is relative: the level moves by how far your finger travels,
    so grabbing mid-edge never jumps.
 3. Release. Cursor returns to where it was, clicks work again.
@@ -85,6 +87,10 @@ arm_key = copilot
 edge_fraction = 0.12
 sensitivity = 1.0
 ```
+
+Sliders are relative: finger position on the pad means nothing, only
+travel counts. At sensitivity 1.0 one full pad height of travel
+changes the level by 60 points; lift and regrab to keep going.
 
 ## Design rules
 
