@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.10
+
+- Continuity refined: a same-ID position teleport (missed lift,
+  reused contact ID, stale first slot) now re-anchors with zero
+  level change instead of applying a capped restart jump. Tiny
+  report jitter is smoothed and accumulated so slow slides stay
+  continuous without drift, and the gesture trace records
+  re-anchor counts. Regrab anywhere continues from the current
+  level; only travel after the regrab counts.
+- Stats simplified: compact overlay shows only CPU, RAM, battery,
+  WiFi. The top bezel no longer repeats memory, power, or uptime;
+  it shows only unique detail: temperature, network throughput,
+  and top process by memory, sampled only while expanded.
+
 ## 0.2.9
 
 - Rollback-safe regression fix: Abel's rollback to the older
