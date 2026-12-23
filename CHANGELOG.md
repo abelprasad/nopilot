@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.2.3
+
+- Stats in the overlay: hold Copilot and the flyout shows compact
+  CPU / RAM / battery / WiFi under the sliders; hover a finger on
+  the top-center of the pad for the detailed bezel (RAM GB,
+  battery state, uptime). Sampled only while the overlay is
+  visible, at most once a second, timer exists only while armed:
+  idle cost stays zero.
+
+- Sliders are relative-delta only, and feel like it: sensitivity
+  1.0 now means one full pad height of travel = 60 points (was the
+  full 0..100 range, so bottom felt like 0 and top like 100).
+  Absolute finger position never maps to a level; lift and regrab
+  (clutch) to keep going. One contact can apply at most 0.30 pad
+  heights of travel, so a missed lift report cannot restart the
+  level with a near-full-pad jump. Probe trace prints per-contact
+  delta. Existing config files keep working: sensitivity = 1.0 is
+  the new 60-point travel.
+
+- Tray/Explorer logo actually embedded: v0.2.1/v0.2.2 shipped an
+  empty PE resource directory because rc.exe is not on PATH on
+  GitHub windows-latest and build.rs only warned, so the updated
+  app kept the generic icon. build.rs now locates rc.exe in the
+  Windows Kits and fails the Windows build if no resource compiler
+  is found; CI/release verify the resource directory is non-empty.
+  The tray also falls back to the ICO bytes compiled into the
+  binary, and delete-then-adds its icon so a stale cached generic
+  icon cannot stick.
+- Overlay "Failed" label removed completely. Set failures for both
+  edges are log-only (%APPDATA%\nopilot\last-*-error.txt) and the
+  next slide retries; the percent always shows.
+- Brightness false failures: readback verify now tolerates one
+  supported step (min 6 points) instead of exact match, and an
+  accepted-but-unverified IOCTL set no longer falls through to
+  slow/flaky per-percent WMI. Brightness that visibly moves no
+  longer reports failure.
+
 ## 0.2.2
 
 - Volume actually works: `IID_IMMDeviceEnumerator` had one wrong
