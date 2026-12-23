@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.9
+
+- Rollback-safe regression fix: Abel's rollback to the older
+  build works, so the post-0.2.4 changes are isolated out. The
+  HID parser is back to the exact v0.2.4 sequence (first
+  X/Y/tip) plus contact ID for clutch continuity, hooks are
+  back on the UI thread with the v0.2.4 arm sequence, and the
+  DPI-awareness change is out. Kept: contact-ID re-anchor,
+  gesture trace copy, screenshot whitelist, clip verify and
+  swallow counts in the trace.
+- Startup after restart fixed: enabling autostart now points
+  the Run value at the installed exe instead of a Downloads
+  extract, every tray start self-heals a stale Run path, hook
+  install and tray NIM_ADD retry while the desktop comes up,
+  the tray icon re-adds on TaskbarCreated, and startup events
+  log to %APPDATA%\nopilot\startup.log.
+
 ## 0.2.8
 
 - Regression fix for the multi-slot parser: tip switch and
