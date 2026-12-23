@@ -362,6 +362,31 @@ extern "system" {
     fn CreatePen(style: i32, width: i32, color: u32) -> *mut c_void;
     fn GetStockObject(which: i32) -> *mut c_void;
     fn SetTextAlign(hdc: *mut c_void, mode: u32) -> u32;
+    fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
+    fn DeleteDC(hdc: *mut c_void) -> BOOL;
+    fn CreateDIBSection(
+        hdc: *mut c_void,
+        bmi: *const u8,
+        usage: u32,
+        bits: *mut *mut c_void,
+        section: HANDLE,
+        offset: u32,
+    ) -> *mut c_void;
+    fn BitBlt(
+        dst: *mut c_void,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        src: *mut c_void,
+        sx: i32,
+        sy: i32,
+        rop: u32,
+    ) -> BOOL;
+    fn SaveDC(hdc: *mut c_void) -> i32;
+    fn RestoreDC(hdc: *mut c_void, saved: i32) -> BOOL;
+    fn IntersectClipRect(hdc: *mut c_void, l: i32, t: i32, r: i32, b: i32) -> i32;
+    fn GetTextExtentPoint32W(hdc: *mut c_void, s: *const u16, n: i32, size: *mut POINT) -> BOOL;
 }
 
 #[link(name = "kernel32")]
@@ -2025,6 +2050,7 @@ struct State {
     saved_cursor: POINT,
     brightness: f32,
     volume: f32,
+    muted: bool,
     // Last percent actually sent to each API; slide events fire far
     // faster than levels change, so identical percents are skipped.
     sent_brightness_pct: i32,
@@ -2083,7 +2109,12 @@ fn sample_stats(force: bool) {
                 let total = (kernel - pk) + (user - pu);
                 if total > 0 {
                     let busy = total.saturating_sub(idle - pi);
-                    st.stats.cpu_pct = Some(((busy * 100) / total).min(100) as u32);
+                    let raw = ((busy * 100) / total).min(100) as u32;
+                    st.stats.cpu_pct = Some(match st.stats.cpu_pct {
+                        Some(prev) if raw.abs_diff(prev) < 2 => prev,
+                        Some(prev) => (prev + raw) / 2,
+                        None => raw,
+                    });
                 }
             }
             st.cpu_prev = Some((idle, kernel, user));
@@ -2121,21 +2152,21 @@ fn sample_stats(force: bool) {
     }
 }
 
-/// Compact overlay only: fixed 280x200, sliders + stats row.
+/// Compact overlay only: fixed 280x168, edge slabs + rings.
 fn resize_overlay() {
     let st = state();
     if st.overlay.is_null() {
         return;
     }
     let screen_w = unsafe { GetSystemMetrics(0) };
-    let height = 200;
+    let height = 168;
     unsafe {
         // SWP_NOZORDER | SWP_NOACTIVATE
         SetWindowPos(
             st.overlay,
             null_mut(),
             (screen_w - 280) / 2,
-            24,
+            16,
             280,
             height,
             0x4 | 0x10,
@@ -2191,7 +2222,9 @@ fn apply(effect: Effect) {
                 actual.bottom
             ));
             st.brightness = brightness_get().unwrap_or(st.brightness);
-            st.volume = volume_get().unwrap_or(st.volume);
+            let probe = volume_probe(E_MULTIMEDIA);
+            st.volume = probe.level.unwrap_or(st.volume);
+            st.muted = probe.muted.unwrap_or(false);
             st.sent_brightness_pct = (st.brightness * 100.0).round() as i32;
             st.sent_volume_pct = (st.volume * 100.0).round() as i32;
             if !st.overlay.is_null() {
@@ -2243,6 +2276,7 @@ fn apply(effect: Effect) {
                 }
                 Edge::Volume => {
                     st.volume = level;
+                    st.muted = false; // volume_set unmutes first
                     if pct != st.sent_volume_pct {
                         let hr = volume_set(level);
                         if hr < 0 {
@@ -2730,11 +2764,12 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
         return 0;
     }
     if m == WM_PAINT {
-        // Apple-polished spec (Opus brainstorm + separate review,
-        // ship-with-tweaks applied): neutral until touched, only
-        // the active row gets color. 280x200 compact, 280x292
-        // compact only, 20px padding, MDL2 icons, stat columns, hairline.
-        // Raw GDI, fonts per paint, no bitmaps kept.
+        // Edges design (Opus 5.6 brainstorm + separate review):
+        // vertical gradient slabs mirror the touchpad edges, hero
+        // number center, gradient activity rings for stats. Shape
+        // pass is a pure-Rust coverage rasterizer (nopilot::overlay)
+        // into a DIB; GDI draws text on top. No Direct2D, no GPU
+        // state, buffer freed every paint. Compact only, 280x168.
         let mut ps = PAINTSTRUCT {
             hdc: null_mut(),
             fErase: 0,
@@ -2754,30 +2789,65 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                 d
             }
         };
-        let scale = |v: i32| v * dpi as i32 / 96;
+        let scale_f = dpi as f32 / 96.0;
+        let scale = |v: i32| (v as f32 * scale_f).round() as i32;
         // COLORREF is 0x00BBGGRR.
-        const BG: u32 = 0x001E_1C1C; // #1C1C1E
-        const LINE: u32 = 0x003A_3838; // #38383A
-        const TRACK: u32 = 0x003C_3A3A; // #3A3A3C
-        const TEXT1: u32 = 0x00F7_F5F5; // #F5F5F7
+        const TEXT1: u32 = 0x00FF_FFFF; // #FFFFFF
         const TEXT2: u32 = 0x009D_9898; // #98989D
-        const FILL: u32 = 0x00B2_AEAE; // #AEAEB2
-        const DIM: u32 = 0x0066_6363; // #636366
-        const AMBER: u32 = 0x000A_9FFF; // #FF9F0A
-        const BLUE: u32 = 0x00FF_840A; // #0A84FF
+        const AMBER_TOP: u32 = 0x0038_B9FF; // #FFB938
+        const BLUE_TOP: u32 = 0x00FF_C264; // #64C2FF
+        const DARK: u32 = 0x001E_1C1C; // #1C1C1E
+        const ICON_DIM: u32 = 0x00D6_D1D1; // #D1D1D6
         const GREEN: u32 = 0x0058_D130; // #30D158
-        const RED: u32 = 0x003A_45FF; // #FF453A
-        let height = 200;
-        let bg = CreateSolidBrush(BG);
-        let full = RECT {
-            left: 0,
-            top: 0,
-            right: scale(280),
-            bottom: scale(height),
+        const RED_TEXT: u32 = 0x0061_69FF; // #FF6961
+
+        let ostate = nopilot::overlay::OverlayState {
+            brightness: st.brightness,
+            volume: st.volume,
+            active: st.active_edge,
+            muted: st.muted,
+            cpu_pct: st.stats.cpu_pct,
+            memory_pct: st.stats.ram_pct,
+            battery_pct: st.stats.battery_pct,
+            charging: st.stats.charging,
         };
-        FillRect(hdc, &full, bg);
-        DeleteObject(bg);
-        SetBkMode(hdc, 1); // TRANSPARENT
+        let (pw, ph, pixels) = nopilot::overlay::render(&ostate, scale_f);
+
+        // Memory DC + top-down 32bpp DIB, freed after the blit.
+        let mem = CreateCompatibleDC(hdc);
+        let mut bmi = [0u8; 40];
+        bmi[0..4].copy_from_slice(&40u32.to_le_bytes());
+        bmi[4..8].copy_from_slice(&(pw as i32).to_le_bytes());
+        bmi[8..12].copy_from_slice(&(-(ph as i32)).to_le_bytes());
+        bmi[12..14].copy_from_slice(&1u16.to_le_bytes());
+        bmi[14..16].copy_from_slice(&32u16.to_le_bytes());
+        let mut bits: *mut c_void = null_mut();
+        let dib = CreateDIBSection(
+            mem,
+            bmi.as_ptr(),
+            0, // DIB_RGB_COLORS
+            &mut bits,
+            null_mut(),
+            0,
+        );
+        if mem.is_null() || dib.is_null() || bits.is_null() {
+            if !dib.is_null() {
+                DeleteObject(dib);
+            }
+            if !mem.is_null() {
+                DeleteDC(mem);
+            }
+            EndPaint(h, &ps);
+            return 0;
+        }
+        let old_bmp = SelectObject(mem, dib);
+        let dst = std::slice::from_raw_parts_mut(bits as *mut u32, pixels.len());
+        for (d, s) in dst.iter_mut().zip(pixels.iter()) {
+            // 0x00RRGGBB -> DIB memory order B,G,R,X.
+            *d = ((s & 0xFF) << 16) | (s & 0xFF00) | ((s >> 16) & 0xFF);
+        }
+        SetBkMode(mem, 1); // TRANSPARENT
+
         let mkfont = |size: i32, weight: i32, face: &str| {
             CreateFontW(
                 -scale(size),
@@ -2791,200 +2861,217 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                 1,
                 0,
                 0,
-                4,
+                4, // ANTIALIASED_QUALITY: grayscale, no ClearType fringe
                 0,
                 wide(face).as_ptr(),
             )
         };
-        let font_label = mkfont(14, 400, "Segoe UI");
-        let font_value = mkfont(14, 600, "Segoe UI Semibold");
-        let font_caption = mkfont(12, 400, "Segoe UI");
-        let font_icon = mkfont(16, 400, "Segoe MDL2 Assets");
-        // DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX = 0x20|0x4|0x800
-        let draw = |text: &str,
-                    x0: i32,
-                    y0: i32,
-                    x1: i32,
-                    y1: i32,
-                    font: *mut c_void,
-                    color: u32,
-                    right: bool| {
-            SelectObject(hdc, font);
-            SetTextColor(hdc, color);
-            let mut rect = RECT {
-                left: scale(x0),
-                top: scale(y0),
-                right: scale(x1),
-                bottom: scale(y1),
-            };
-            let t = wide(text);
-            let fmt = 0x824 | if right { 0x2 } else { 0x0 };
-            DrawTextW(hdc, t.as_ptr(), t.len() as i32 - 1, &mut rect, fmt);
-        };
-        let vol_icon = match (st.volume * 100.0).round() as i32 {
-            0 => "\u{E992}",
-            1..=33 => "\u{E993}",
-            34..=66 => "\u{E994}",
-            _ => "\u{E995}",
-        };
-        let rows = [
-            (
-                "\u{E706}",
-                "Brightness",
-                st.brightness,
-                Edge::Brightness,
-                AMBER,
-                16,
-            ),
-            (vol_icon, "Volume", st.volume, Edge::Volume, BLUE, 64),
-        ];
-        for (icon, label, level, edge, accent, y) in rows {
-            let active = st.active_edge == Some(edge);
-            let idle = st.active_edge.is_some() && !active;
-            draw(
-                icon,
-                20,
-                y,
-                36,
-                y + 20,
-                font_icon,
-                if active { accent } else { TEXT2 },
-                false,
-            );
-            draw(
-                label,
-                44,
-                y,
-                200,
-                y + 20,
-                font_label,
-                if idle { TEXT2 } else { TEXT1 },
-                false,
-            );
-            draw(
-                &format!("{}%", (level * 100.0).round() as i32),
-                200,
-                y,
-                260,
-                y + 20,
-                font_value,
-                if idle { TEXT2 } else { TEXT1 },
-                true,
-            );
-            // Bar 44..260, 4px rest / 6px active growing 1px each way.
-            let bar_y = y + 27;
-            let bar_h = if active { 6 } else { 4 };
-            let top = bar_y - if active { 1 } else { 0 };
-            let null_pen = GetStockObject(8);
-            let old_pen = SelectObject(hdc, null_pen);
-            let track = CreateSolidBrush(TRACK);
-            let old_brush = SelectObject(hdc, track);
-            RoundRect(
-                hdc,
-                scale(44),
-                scale(top),
-                scale(260) + 1,
-                scale(top + bar_h) + 1,
-                scale(bar_h),
-                scale(bar_h),
-            );
-            SelectObject(hdc, old_brush);
-            DeleteObject(track);
-            let fill_w = (216.0 * level.clamp(0.0, 1.0)).round() as i32;
-            if fill_w > 0 {
-                let color = if active {
-                    accent
-                } else if idle {
-                    DIM
-                } else {
-                    FILL
+        let font_hero = mkfont(48, 600, "Segoe UI Semibold");
+        let font_idle = mkfont(28, 600, "Segoe UI Semibold");
+        let font_name = mkfont(13, 400, "Segoe UI");
+        let font_ring = mkfont(13, 600, "Segoe UI Semibold");
+        let font_caption = mkfont(11, 400, "Segoe UI");
+        let font_wifi = mkfont(12, 400, "Segoe UI");
+        let font_icon = mkfont(20, 400, "Segoe MDL2 Assets");
+        let font_wifi_icon = mkfont(14, 400, "Segoe MDL2 Assets");
+
+        // Centered text with its baseline at `baseline` (96-DPI px).
+        // DT_SINGLELINE|DT_CENTER|DT_NOPREFIX|DT_END_ELLIPSIS.
+        let draw_center =
+            |text: &str, cx: i32, baseline: i32, half_w: i32, font: *mut c_void, color: u32| {
+                SelectObject(mem, font);
+                SetTextColor(mem, color);
+                let mut rect = RECT {
+                    left: scale(cx - half_w),
+                    top: scale(baseline) - scale(60),
+                    right: scale(cx + half_w),
+                    bottom: scale(baseline),
                 };
-                let fill = CreateSolidBrush(color);
-                let old_brush = SelectObject(hdc, fill);
-                let w = fill_w.max(bar_h);
-                RoundRect(
-                    hdc,
-                    scale(44),
-                    scale(top),
-                    scale(44 + w) + 1,
-                    scale(top + bar_h) + 1,
-                    scale(bar_h),
-                    scale(bar_h),
+                let t = wide(text);
+                DrawTextW(
+                    mem,
+                    t.as_ptr(),
+                    t.len() as i32 - 1,
+                    &mut rect,
+                    0x20 | 0x1 | 0x800 | 0x8000 | 0x8, // + DT_BOTTOM
                 );
-                SelectObject(hdc, old_brush);
-                DeleteObject(fill);
+            };
+
+        let bri_pct = (st.brightness * 100.0).round() as i32;
+        let vol_pct = (st.volume * 100.0).round() as i32;
+        match st.active_edge {
+            Some(edge) => {
+                let (value, name, color) = match edge {
+                    Edge::Brightness => (bri_pct, "Brightness", TEXT1),
+                    Edge::Volume => {
+                        if st.muted {
+                            (vol_pct, "Muted", TEXT2)
+                        } else {
+                            (vol_pct, "Volume", TEXT1)
+                        }
+                    }
+                };
+                draw_center(&value.to_string(), 140, 46, 72, font_hero, color);
+                draw_center(name, 140, 62, 72, font_name, TEXT2);
             }
-            SelectObject(hdc, old_pen);
+            None => {
+                draw_center(&bri_pct.to_string(), 104, 46, 36, font_idle, TEXT1);
+                draw_center("Brightness", 104, 62, 36, font_name, TEXT2);
+                let vol_color = if st.muted { TEXT2 } else { TEXT1 };
+                draw_center(&vol_pct.to_string(), 176, 46, 36, font_idle, vol_color);
+                draw_center(
+                    if st.muted { "Muted" } else { "Volume" },
+                    176,
+                    62,
+                    36,
+                    font_name,
+                    TEXT2,
+                );
+            }
         }
-        // Hairline + stat columns CPU / Memory / Battery.
-        let line_brush = CreateSolidBrush(LINE);
-        let hair = RECT {
-            left: scale(20),
-            top: scale(112),
-            right: scale(260),
-            bottom: scale(112) + 1,
-        };
-        FillRect(hdc, &hair, line_brush);
-        DeleteObject(line_brush);
-        let cpu = st
+
+        // Ring values + captions. Centers shared with rasterizer.
+        let centers = nopilot::overlay::ring_centers(st.stats.battery_pct.is_some());
+        let cpu_text = st
             .stats
             .cpu_pct
-            .map(|v| format!("{v}%"))
-            .unwrap_or_else(|| "--".into());
-        let batt = st
-            .stats
-            .battery_pct
-            .map(|v| format!("{v}%"))
-            .unwrap_or_else(|| "--".into());
-        let batt_color = if st.stats.charging {
-            GREEN
-        } else if st.stats.battery_pct.map(|v| v <= 20).unwrap_or(false) {
-            RED
-        } else {
-            TEXT1
-        };
-        let cols = [
-            ("CPU", cpu, TEXT1),
-            ("Memory", format!("{}%", st.stats.ram_pct), TEXT1),
-            (
-                if st.stats.charging {
-                    "Charging"
-                } else {
-                    "Battery"
-                },
-                batt,
-                batt_color,
-            ),
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "\u{2013}".into());
+        let mut ring_labels: Vec<(String, String, u32, u32)> = vec![
+            (cpu_text, "CPU".into(), TEXT1, TEXT2),
+            (st.stats.ram_pct.to_string(), "Memory".into(), TEXT1, TEXT2),
         ];
-        for (i, (caption, value, color)) in cols.iter().enumerate() {
-            let x = 20 + i as i32 * 80;
-            draw(caption, x, 122, x + 80, 138, font_caption, TEXT2, false);
-            draw(value, x, 138, x + 80, 158, font_value, *color, false);
+        if let Some(batt) = st.stats.battery_pct {
+            let low = batt <= 20 && !st.stats.charging;
+            ring_labels.push((
+                batt.to_string(),
+                if st.stats.charging {
+                    "Charging".into()
+                } else {
+                    "Battery".into()
+                },
+                if low { RED_TEXT } else { TEXT1 },
+                if st.stats.charging { GREEN } else { TEXT2 },
+            ));
         }
-        // WiFi row.
-        draw("\u{E701}", 20, 166, 36, 186, font_icon, TEXT2, false);
-        if st.stats.wifi_ssid.is_empty() {
-            draw("Not connected", 44, 166, 260, 186, font_label, TEXT2, false);
+        for (i, (value, caption, vcolor, ccolor)) in ring_labels.iter().enumerate() {
+            let cx = centers[i] as i32;
+            draw_center(value, cx, 97, 26, font_ring, *vcolor);
+            draw_center(caption, cx, 125, 26, font_caption, *ccolor);
+        }
+
+        // WiFi row: strength glyph + SSID, centered as a group.
+        let wifi_glyph = if st.stats.wifi_ssid.is_empty() {
+            "\u{E701}"
         } else {
-            draw(
-                &format!(
-                    "{}  {}%",
-                    st.stats.wifi_ssid,
-                    st.stats.wifi_signal.unwrap_or(0)
-                ),
-                44,
-                166,
-                260,
-                186,
-                font_label,
-                TEXT1,
-                false,
+            match st.stats.wifi_signal.unwrap_or(0) {
+                0..=25 => "\u{E872}",
+                26..=50 => "\u{E873}",
+                51..=75 => "\u{E874}",
+                _ => "\u{E701}",
+            }
+        };
+        let wifi_text = if st.stats.wifi_ssid.is_empty() {
+            "No Wi-Fi".to_string()
+        } else {
+            st.stats.wifi_ssid.clone()
+        };
+        SelectObject(mem, font_wifi);
+        let mut extent = POINT::default();
+        let wt = wide(&wifi_text);
+        GetTextExtentPoint32W(mem, wt.as_ptr(), wt.len() as i32 - 1, &mut extent);
+        let text_w = (extent.x / scale_f.max(0.01) as i32).min(122);
+        let group_w = 14 + 6 + text_w;
+        let gx = 140 - group_w / 2;
+        draw_center(wifi_glyph, gx + 7, 151, 10, font_wifi_icon, TEXT2);
+        {
+            SelectObject(mem, font_wifi);
+            SetTextColor(mem, TEXT2);
+            let mut rect = RECT {
+                left: scale(gx + 20),
+                top: scale(151) - scale(30),
+                right: scale(gx + 20 + 122),
+                bottom: scale(151),
+            };
+            DrawTextW(
+                mem,
+                wt.as_ptr(),
+                wt.len() as i32 - 1,
+                &mut rect,
+                0x20 | 0x800 | 0x8000 | 0x8,
             );
         }
-        DeleteObject(font_label);
-        DeleteObject(font_value);
-        DeleteObject(font_caption);
-        DeleteObject(font_icon);
+
+        // Slab icons with waterline invert: glyph drawn twice with
+        // complementary clips, dark below the fill line, accent
+        // above. Dimmed/muted slabs get a solid light glyph.
+        let vol_glyph = if st.muted {
+            "\u{E74F}"
+        } else {
+            match vol_pct {
+                0 => "\u{E992}",
+                1..=33 => "\u{E993}",
+                34..=66 => "\u{E994}",
+                _ => "\u{E995}",
+            }
+        };
+        let icons = [
+            (
+                24,
+                "\u{E706}",
+                st.brightness,
+                AMBER_TOP,
+                st.active_edge != Some(Edge::Volume),
+            ),
+            (
+                236,
+                vol_glyph,
+                st.volume,
+                BLUE_TOP,
+                st.active_edge != Some(Edge::Brightness) && !st.muted,
+            ),
+        ];
+        for (x, glyph, level, accent, full) in icons {
+            if full {
+                let fill_h = (144.0 * level.clamp(0.0, 1.0)).round() as i32;
+                let waterline = 12 + 144 - fill_h;
+                // Above the line: accent.
+                SaveDC(mem);
+                IntersectClipRect(mem, scale(x - 4), 0, scale(x + 24), scale(waterline));
+                draw_center(glyph, x + 10, 146, 14, font_icon, accent);
+                RestoreDC(mem, -1);
+                // Below the line: dark on the fill.
+                SaveDC(mem);
+                IntersectClipRect(
+                    mem,
+                    scale(x - 4),
+                    scale(waterline),
+                    scale(x + 24),
+                    scale(168),
+                );
+                draw_center(glyph, x + 10, 146, 14, font_icon, DARK);
+                RestoreDC(mem, -1);
+            } else {
+                draw_center(glyph, x + 10, 146, 14, font_icon, ICON_DIM);
+            }
+        }
+
+        BitBlt(hdc, 0, 0, pw as i32, ph as i32, mem, 0, 0, 0x00CC_0020); // SRCCOPY
+        SelectObject(mem, old_bmp);
+        DeleteObject(dib);
+        DeleteDC(mem);
+        for font in [
+            font_hero,
+            font_idle,
+            font_name,
+            font_ring,
+            font_caption,
+            font_wifi,
+            font_icon,
+            font_wifi_icon,
+        ] {
+            DeleteObject(font);
+        }
         EndPaint(h, &ps);
         return 0;
     }
@@ -3390,6 +3477,7 @@ pub fn run(probe: bool) -> i32 {
             sent_brightness_pct: -1,
             sent_volume_pct: -1,
             active_edge: None,
+            muted: false,
             stats: Stats::default(),
             stats_at_ms: 0,
             cpu_prev: None,
@@ -3461,9 +3549,9 @@ pub fn run(probe: bool) -> i32 {
             wide("NoPilot").as_ptr(),
             WS_POPUP,
             (screen_w - 280) / 2,
-            24,
+            16,
             280,
-            200,
+            168,
             null_mut(),
             null_mut(),
             inst,
