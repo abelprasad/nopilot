@@ -45,7 +45,9 @@ and offers restart. While the repo is private it needs a token in
 
 1. Hold the Copilot key. A small overlay shows brightness and volume.
 2. Slide a finger along the left edge for brightness, right edge for volume.
-3. The overlay also shows CPU, RAM, battery, and WiFi.
+3. The overlay mirrors the pad: orange brightness slab left, blue
+   volume slab right, hero number center, CPU/Memory/Battery rings
+   and WiFi between them.
    Control is relative: the level moves by how far your finger travels,
    so grabbing mid-edge never jumps.
 3. Release. Cursor returns to where it was, clicks work again.

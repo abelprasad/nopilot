@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.14
+
+- Overlay redesigned, colorful and compact (280x168): vertical
+  gradient slabs mirror the touchpad edges (orange brightness
+  left, blue volume right, dimmed own-hue when the other edge is
+  active, grey only when muted), hero number center, gradient
+  activity rings for CPU (purple), Memory (cyan), and Battery
+  (green, red when low), WiFi strength glyph + SSID. Shape pass
+  is a pure-Rust coverage rasterizer into a DIB with GDI text on
+  top: no Direct2D, no webview, buffer freed every paint, idle
+  cost unchanged. Design: Opus 5.6 brainstorm plus separate
+  Opus review, ship-with-tweaks applied.
+
 ## 0.2.13
 
 - Compact overlay only: top bezel and its uptime row removed.
