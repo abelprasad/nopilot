@@ -2,12 +2,22 @@
 
 # NoPilot
 
-Put the Copilot key to work.
+<p align="center">
+  <a href="https://github.com/abelprasad/nopilot/actions/workflows/ci.yml"><img src="https://github.com/abelprasad/nopilot/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/abelprasad/nopilot/releases/latest"><img src="https://img.shields.io/github/v/release/abelprasad/nopilot" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT license"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2011-0078D4.svg" alt="Windows 11">
+  <img src="https://img.shields.io/badge/RAM-~2.4%20MB-green.svg" alt="About 2.4 MB RAM">
+</p>
+
+Put the Copilot key to work. [abelprasad.dev/nopilot](https://abelprasad.dev/nopilot/)
 
 NoPilot is a tiny native Windows toolbox written in Rust. Hold the Copilot
 key and your Precision TouchPad edges become sliders: left edge brightness,
 right edge volume. Release the key and the pad is a normal trackpad again.
 The Copilot app never opens.
+
+<p align="center"><img src="docs/assets/overlay-brightness.png" width="420" alt="NoPilot overlay: orange brightness slider, blue volume slider, CPU, Memory and Battery percent rings, WiFi, Bluetooth and uptime under"></p>
 
 ## Why
 
@@ -38,16 +48,15 @@ updates, roll back, or exit. First run creates
 Manual only, zero idle cost: tray "Check for updates" or
 `nopilot update` checks GitHub Releases, verifies the download
 against the release SHA-256, keeps the previous version for rollback,
-and offers restart. While the repo is private it needs a token in
-`%APPDATA%\nopilot\token.txt`. Design: `docs/UPDATER.md`.
+and offers restart. Design: `docs/UPDATER.md`.
 
 ## Use
 
 1. Hold the Copilot key. A small overlay shows brightness and volume.
 2. Slide a finger along the left edge for brightness, right edge for volume.
 3. The overlay is simple: an orange brightness slider, a blue
-   volume slider, CPU/Memory/Battery rings, and WiFi, Bluetooth,
-   and uptime under.
+   volume slider, CPU/Memory/Battery percent rings, and WiFi,
+   Bluetooth, and uptime under.
    Control is relative: the level moves by how far your finger travels,
    so grabbing mid-edge never jumps.
 4. Release. Cursor returns to where it was, clicks work again.
@@ -77,7 +86,7 @@ self-test report") exercises the real set path on both default
 roles, verifies by readback, restores your level, and copies a
 pasteable report to the clipboard. The overlay never shows a level
 that did not happen: a failed set snaps the bar back to the real
-level, reads "Failed", and logs details to
+level and logs details to
 `%APPDATA%\nopilot\last-volume-error.txt`.
 
 ## Config
@@ -107,8 +116,9 @@ changes the level by 60 points; lift and regrab to keep going.
 
 ## Roadmap
 
-- iPhone sharing: LocalSend-protocol receiver as an optional module,
-  off by default, accept prompt and PIN before any file lands.
+- iPhone sharing: parked while a no-external-app path gets
+  brainstormed. Whatever ships will be an optional module, off by
+  default, with an accept prompt before any file lands.
 - Whatever else the laptop should have shipped with. See
   [docs/ROADMAP.md](docs/ROADMAP.md).
 
