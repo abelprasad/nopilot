@@ -1867,6 +1867,8 @@ pub fn selftest() -> i32 {
         Some(v) => out += &format!("brightness current: {:.0}%\n", v * 100.0),
         None => out += "brightness current: unavailable\n",
     }
+    out += "--- gesture trace ---\n";
+    out += &gesture_trace_report();
     out += if all_ok {
         "RESULT: OK\n"
     } else {
@@ -1999,6 +2001,14 @@ struct State {
     wmi_path: String,
     preparsed: Vec<u8>,
     device: HANDLE,
+    // Link collections that carry a finger slot (X+Y caps). A PTP
+    // report contains every slot at once; parsing only the first
+    // X/Y/tip bound the slide to a stale slot across lift/regrab.
+    finger_links: Vec<u16>,
+    // Bounded gesture trace ring, copied from the tray in one
+    // click. Recorded only while armed (or probing).
+    trace: std::collections::VecDeque<String>,
+    trace_seq: u64,
     x_range: (i32, i32),
     y_range: (i32, i32),
     kb_hook: HHOOK,
@@ -2132,6 +2142,7 @@ fn apply(effect: Effect) {
             }
         },
         Effect::Disarmed => unsafe {
+            save_gesture_trace();
             st.active_edge = None;
             st.bezel = false;
             if !st.overlay.is_null() {
@@ -2281,6 +2292,8 @@ fn ensure_preparsed(device: HANDLE) {
         {
             return;
         }
+        let mut x_links: Vec<u16> = Vec::new();
+        let mut y_links: Vec<u16> = Vec::new();
         for c in &vcaps[..len as usize] {
             if c.usage_page != 0x01 {
                 continue;
@@ -2292,23 +2305,37 @@ fn ensure_preparsed(device: HANDLE) {
             };
             if lo <= 0x30 && 0x30 <= hi {
                 st.x_range = (c.logical_min, c.logical_max);
+                x_links.push(c.link_collection);
             }
             if lo <= 0x31 && 0x31 <= hi {
                 st.y_range = (c.logical_min, c.logical_max);
+                y_links.push(c.link_collection);
             }
         }
+        // Finger slots = link collections carrying both X and Y.
+        st.finger_links = x_links
+            .into_iter()
+            .filter(|l| y_links.contains(l))
+            .collect();
+        st.finger_links.sort_unstable();
+        st.finger_links.dedup();
         if st.probe {
             println!(
-                "touchpad preparsed {} bytes, X range {:?}, Y range {:?}",
+                "touchpad preparsed {} bytes, X range {:?}, Y range {:?}, finger slots {:?}",
                 st.preparsed.len(),
                 st.x_range,
-                st.y_range
+                st.y_range,
+                st.finger_links
             );
         }
     }
 }
 
 fn usage_value(page: u16, usage: u16, report: &mut [u8]) -> Option<u32> {
+    usage_value_link(page, 0, usage, report)
+}
+
+fn usage_value_link(page: u16, link: u16, usage: u16, report: &mut [u8]) -> Option<u32> {
     let st = state();
     if st.preparsed.is_empty() {
         return None;
@@ -2318,7 +2345,7 @@ fn usage_value(page: u16, usage: u16, report: &mut [u8]) -> Option<u32> {
         let status = HidP_GetUsageValue(
             0,
             page,
-            0,
+            link,
             usage,
             &mut value,
             st.preparsed.as_ptr() as *const c_void,
@@ -2363,6 +2390,78 @@ fn handle_raw_input(l: LPARAM) {
     }
 }
 
+/// One finger slot parsed from a PTP report.
+struct ParsedContact {
+    link: u16,
+    id: u32,
+    tip: Option<u32>,
+    confidence: Option<u32>,
+    x: Option<f32>,
+    y: Option<f32>,
+}
+
+/// Append one line to the bounded gesture trace ring. Only called
+/// while armed or probing, so idle cost stays zero.
+fn trace_line(line: String) {
+    let st = state();
+    st.trace_seq += 1;
+    let seq = st.trace_seq;
+    if st.trace.len() >= 400 {
+        st.trace.pop_front();
+    }
+    st.trace.push_back(format!("#{seq} {line}"));
+    if st.probe {
+        println!("trace {line}");
+    }
+}
+
+/// The one-click gesture trace report: config, then every contact
+/// the machine saw while armed (slot, contact ID, tip, position,
+/// kind, delta, level). Paste it and continuity is diagnosable
+/// without a probe session. Falls back to the file written on
+/// disarm when this process has no trace (CLI selftest).
+fn gesture_trace_report() -> String {
+    let mut out = format!("NoPilot {} gesture trace\n", env!("CARGO_PKG_VERSION"));
+    let in_memory: Vec<String> = unsafe {
+        match (*std::ptr::addr_of!(STATE)).as_ref() {
+            Some(st) if !st.trace.is_empty() => {
+                out += &format!(
+                    "config sensitivity={} edge_fraction={} finger_slots={:?}\n",
+                    st.cfg.sensitivity, st.cfg.edge_fraction, st.finger_links
+                );
+                st.trace.iter().cloned().collect()
+            }
+            _ => Vec::new(),
+        }
+    };
+    if !in_memory.is_empty() {
+        out += &in_memory.join("\n");
+        out += "\n";
+        return out;
+    }
+    let path = appdata_file("gesture-trace.txt");
+    match std::fs::read_to_string(&path) {
+        Ok(text) if text.contains('#') => text,
+        _ => {
+            out += "no gesture trace yet: hold Copilot, slide an edge, lift, regrab, slide again, then copy the trace.\n";
+            out
+        }
+    }
+}
+
+/// Persist the trace ring so CLI selftest can include it too.
+fn save_gesture_trace() {
+    let report = gesture_trace_report();
+    if !report.contains('#') {
+        return;
+    }
+    let path = appdata_file("gesture-trace.txt");
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&path, report);
+}
+
 fn handle_report(report: &mut [u8], size_hid: usize, count: usize) {
     let st = state();
     if st.probe {
@@ -2372,71 +2471,143 @@ fn handle_report(report: &mut [u8], size_hid: usize, count: usize) {
             .collect();
         println!("hid report {size_hid}B x{count}: {}", hex.join(" "));
     }
-    let x_raw = usage_value(0x01, 0x30, report);
-    let y_raw = usage_value(0x01, 0x31, report);
-    // Tip switch: Digitizer page 0x0D, usage 0x42. Keep the Option:
-    // absent is not the same as down.
-    let tip = usage_value(0x0D, 0x42, report);
-    // Lift first, position or not. PTP lift reports often carry no
-    // X/Y; ignoring them left the old slide alive, so a regrab at
-    // the opposite end applied a full-pad delta and the level
-    // restarted instead of continuing (clutch bug, both directions).
-    if tip == Some(0) {
-        let st = state();
-        if st.probe && st.machine.slide.is_some() {
-            println!("trace lift (slide cleared)");
+    // Parse EVERY finger slot in the report. The old code read
+    // only the first X/Y/tip (link collection 0): across a
+    // lift+regrab the new finger lands in a different slot with a
+    // new contact ID, while the first slot reports tip=0 with a
+    // stale position. Binding the slide to that stale slot is
+    // what made the bottom feel like 0 and the top like 100 on
+    // real hardware. Now each contact carries its HID contact ID
+    // and the machine re-anchors relative on any new ID.
+    let links: Vec<u16> = if st.finger_links.is_empty() {
+        vec![0]
+    } else {
+        st.finger_links.clone()
+    };
+    let (x_range, y_range) = (st.x_range, st.y_range);
+    let mut contacts: Vec<ParsedContact> = Vec::new();
+    for link in links {
+        let tip = usage_value_link(0x0D, link, 0x42, report);
+        let id = usage_value_link(0x0D, link, 0x51, report).unwrap_or(link as u32);
+        let confidence = usage_value_link(0x0D, link, 0x47, report);
+        let x =
+            usage_value_link(0x01, link, 0x30, report).map(|v| normalize(v, x_range.0, x_range.1));
+        let y =
+            usage_value_link(0x01, link, 0x31, report).map(|v| normalize(v, y_range.0, y_range.1));
+        if tip.is_none() && x.is_none() && y.is_none() {
+            continue;
         }
-        st.machine.lift();
+        contacts.push(ParsedContact {
+            link,
+            id,
+            tip,
+            confidence,
+            x,
+            y,
+        });
+    }
+    // Order inside one report: the bound contact's lift first,
+    // then fingers down, then other lifts. A lift+regrab in the
+    // same report then clears the old slide before the new
+    // contact grabs, instead of the new contact being swallowed.
+    let bound_id = state().machine.slide.map(|s| s.contact_id);
+    contacts.sort_by_key(|c| match (c.tip, bound_id) {
+        (Some(0), Some(b)) if c.id == b => 0,
+        (Some(0), _) => 2,
+        _ => 1,
+    });
+    for pc in contacts {
+        handle_contact(pc);
+    }
+}
+
+fn handle_contact(pc: ParsedContact) {
+    let st = state();
+    let armed_or_probe = st.machine.armed || st.probe;
+    // Palm / low-confidence contact: never drives a slide.
+    if pc.tip == Some(1) && pc.confidence == Some(0) {
+        if armed_or_probe {
+            trace_line(format!(
+                "ignore-palm link={} id={} x={:?} y={:?}",
+                pc.link, pc.id, pc.x, pc.y
+            ));
+        }
         return;
     }
-    if let (Some(xr), Some(yr)) = (x_raw, y_raw) {
-        let st = state();
-        let contact = Contact {
-            x: normalize(xr, st.x_range.0, st.x_range.1),
-            y: normalize(yr, st.y_range.0, st.y_range.1),
-            tip: true,
-        };
-        if st.probe {
-            println!(
-                "contact raw=({xr},{yr}) norm=({:.3},{:.3}) tip={tip:?}",
-                contact.x, contact.y
+    if pc.tip == Some(0) {
+        // Lift. Only the bound contact's lift clears the slide;
+        // empty slots report tip=0 every report and are ignored
+        // by the machine's contact-ID check.
+        let was_bound = st.machine.slide.map(|s| s.contact_id) == Some(pc.id);
+        if let (Some(x), Some(y)) = (pc.x, pc.y) {
+            let levels = (st.brightness, st.volume);
+            let cfg = st.cfg;
+            st.machine.contact(
+                Contact {
+                    id: pc.id,
+                    x,
+                    y,
+                    tip: false,
+                },
+                levels,
+                &cfg,
             );
+        } else if was_bound {
+            st.machine.lift();
         }
-        // Top-center hover expands the detailed stats bezel; edge
-        // strips at the top still belong to the sliders.
-        if st.machine.armed {
-            let bezel = contact.y <= 0.12 && contact.x > 0.25 && contact.x < 0.75;
-            if bezel != st.bezel {
-                st.bezel = bezel;
-                if bezel {
-                    sample_stats(true);
-                }
-                resize_overlay();
+        if armed_or_probe && was_bound {
+            trace_line(format!("lift link={} id={} slide cleared", pc.link, pc.id));
+        }
+        return;
+    }
+    let (Some(x), Some(y)) = (pc.x, pc.y) else {
+        return;
+    };
+    let contact = Contact {
+        id: pc.id,
+        x,
+        y,
+        tip: true,
+    };
+    // Top-center touch expands the detailed stats bezel; edge
+    // strips at the top still belong to the sliders. Finger
+    // position, not cursor: the cursor is frozen while armed.
+    if st.machine.armed {
+        let bezel = contact.y <= 0.12 && contact.x > 0.25 && contact.x < 0.75;
+        if bezel != st.bezel {
+            st.bezel = bezel;
+            if bezel {
+                sample_stats(true);
             }
+            resize_overlay();
         }
-        let before = st.machine.slide.map(|s| s.edge);
-        let levels = (st.brightness, st.volume);
-        let cfg = st.cfg;
-        let effect = st.machine.contact(contact, levels, &cfg);
-        if st.probe {
-            // Gesture trace: grab / side-switch / slide with the
-            // level each contact produced, so continuity and side
-            // switching are diagnosable from one probe paste.
-            if let Effect::SetLevel(edge, level) = effect {
+    }
+    let before = st.machine.slide.map(|s| (s.edge, s.contact_id));
+    let levels = (st.brightness, st.volume);
+    let cfg = st.cfg;
+    let effect = st.machine.contact(contact, levels, &cfg);
+    if armed_or_probe {
+        let (kind, edge, level, delta) = match effect {
+            Effect::SetLevel(edge, level) => {
                 let kind = match before {
                     None => "grab",
-                    Some(prev) if prev != edge => "switch",
+                    Some((_, prev_id)) if prev_id != pc.id => "regrab",
+                    Some((prev_edge, _)) if prev_edge != edge => "switch",
                     Some(_) => "slide",
                 };
                 let delta = st.machine.slide.map(|s| s.last_delta).unwrap_or(0.0);
-                println!(
-                    "trace {kind} edge={edge:?} x={:.3} y={:.3} delta={delta:+.3} level={level:.3}",
-                    contact.x, contact.y
-                );
+                (kind, Some(edge), Some(level), delta)
             }
-        }
-        apply(effect);
+            _ => ("ignore", None, None, 0.0),
+        };
+        // Slide lines flood the ring; keep every grab/regrab/
+        // switch/lift and slide lines, the ring is bounded.
+        trace_line(format!(
+            "{kind} link={} id={} tip={:?} conf={:?} x={:.3} y={:.3} edge={edge:?} delta={delta:+.3} level={level:?}",
+            pc.link, pc.id, pc.tip, pc.confidence, contact.x, contact.y
+        ));
     }
+    apply(effect);
 }
 
 // ---------- overlay ----------
@@ -2943,6 +3114,7 @@ fn tray_menu(hwnd: HWND) {
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, 6, wide("Copy self-test report").as_ptr());
+        AppendMenuW(menu, MF_STRING, 7, wide("Copy gesture trace").as_ptr());
         AppendMenuW(menu, MF_STRING, 4, wide("Check for updates").as_ptr());
         if crate::update::has_backup() {
             AppendMenuW(menu, MF_STRING, 5, wide("Rollback to previous").as_ptr());
@@ -2987,6 +3159,22 @@ fn tray_menu(hwnd: HWND) {
                         "Self-test OK. Report copied to clipboard."
                     } else {
                         "Self-test FAILED. Report copied to clipboard, paste it."
+                    })
+                    .as_ptr(),
+                    wide("NoPilot").as_ptr(),
+                    0,
+                );
+            }
+            7 => {
+                save_gesture_trace();
+                let report = gesture_trace_report();
+                let copied = copy_to_clipboard(&report);
+                MessageBoxW(
+                    hwnd,
+                    wide(if copied {
+                        "Gesture trace copied to clipboard. Paste it."
+                    } else {
+                        "Gesture trace saved to %APPDATA%\\nopilot\\gesture-trace.txt"
                     })
                     .as_ptr(),
                     wide("NoPilot").as_ptr(),
@@ -3094,6 +3282,9 @@ pub fn run(probe: bool) -> i32 {
             wmi_method_class: null_mut(),
             wmi_path: String::new(),
             preparsed: Vec::new(),
+            finger_links: Vec::new(),
+            trace: std::collections::VecDeque::new(),
+            trace_seq: 0,
             device: null_mut(),
             x_range: (0, 1000),
             y_range: (0, 1000),
