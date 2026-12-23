@@ -449,7 +449,15 @@ struct PROCESS_INFORMATION {
 #[link(name = "shell32")]
 extern "system" {
     fn Shell_NotifyIconW(msg: u32, data: *mut NOTIFYICONDATAW) -> BOOL;
+    fn SHChangeNotify(event: i32, flags: u32, item1: *const c_void, item2: *const c_void);
+    fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> i32;
 }
+
+/// AppUserModelID shared by the process and the Start Menu shortcut.
+/// Without it on the .lnk, Windows Search treats the shortcut as a
+/// plain file link: it may not surface as an app, and taskbar
+/// grouping/pinning does not match the running tray process.
+pub const APP_USER_MODEL_ID: &str = "AbelPrasad.NoPilot";
 
 #[link(name = "hid")]
 extern "system" {
@@ -3388,6 +3396,7 @@ fn load_config() -> Config {
 
 pub fn run(probe: bool) -> i32 {
     unsafe {
+        SetCurrentProcessExplicitAppUserModelID(wide(APP_USER_MODEL_ID).as_ptr());
         CoInitializeEx(null_mut(), 2); // COINIT_APARTMENTTHREADED
         if !probe {
             // GUI subsystem: no console exists to hide. The mutex also
@@ -3542,6 +3551,7 @@ pub fn run(probe: bool) -> i32 {
         }
         if !probe {
             heal_autostart();
+            heal_start_menu_shortcut();
         }
 
         if probe {
@@ -3634,13 +3644,19 @@ pub fn install_dir() -> std::path::PathBuf {
     std::path::PathBuf::from(base).join("NoPilot")
 }
 
+/// The Start Menu Programs shortcut is what Windows Search indexes
+/// as an installed app. It must live under Programs (not just the
+/// Desktop) or searching "NoPilot" finds the Downloads zip instead.
+fn start_menu_shortcut() -> Option<std::path::PathBuf> {
+    std::env::var("APPDATA").ok().map(|appdata| {
+        std::path::PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs\NoPilot.lnk")
+    })
+}
+
 fn shortcut_paths() -> Vec<std::path::PathBuf> {
     let mut paths = Vec::new();
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        paths.push(
-            std::path::PathBuf::from(appdata)
-                .join(r"Microsoft\Windows\Start Menu\Programs\NoPilot.lnk"),
-        );
+    if let Some(start) = start_menu_shortcut() {
+        paths.push(start);
     }
     if let Ok(profile) = std::env::var("USERPROFILE") {
         paths.push(std::path::PathBuf::from(profile).join(r"Desktop\NoPilot.lnk"));
@@ -3648,8 +3664,94 @@ fn shortcut_paths() -> Vec<std::path::PathBuf> {
     paths
 }
 
-/// Create a .lnk via IShellLinkW + IPersistFile, manual COM.
+// Shell shortcut GUIDs, exact bytes, asserted in tests like the
+// Core Audio GUIDs: one wrong byte is a silent E_NOINTERFACE.
+// IID_IPropertyStore {886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99}
+const IID_IPROPERTY_STORE: [u8; 16] = [
+    0xEB, 0x8E, 0x6D, 0x88, 0xF2, 0x8C, 0x46, 0x44, 0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99,
+];
+// PKEY_AppUserModel_ID fmtid {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, pid 5
+const PKEY_APP_USER_MODEL_ID_FMTID: [u8; 16] = [
+    0x55, 0x28, 0x4C, 0x9F, 0x79, 0x9F, 0x39, 0x4B, 0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3,
+];
+
+#[repr(C)]
+struct PropertyKey {
+    fmtid: [u8; 16],
+    pid: u32,
+}
+
+#[repr(C)]
+struct PropVariant {
+    vt: u16,
+    reserved1: u16,
+    reserved2: u16,
+    reserved3: u16,
+    // Union is 16 bytes on x64; VT_LPWSTR uses the first pointer.
+    value: [*const u16; 2],
+}
+
+/// Stamp PKEY_AppUserModel_ID on the shortcut so Search and the
+/// taskbar treat it as the NoPilot app, matching the process ID set
+/// in run(). Best effort: a plain .lnk still launches without it.
+unsafe fn set_shortcut_app_id(shell_link: *mut c_void) {
+    type QueryInterface =
+        unsafe extern "system" fn(*mut c_void, *const [u8; 16], *mut *mut c_void) -> i32;
+    let qi: QueryInterface = std::mem::transmute(com_call(shell_link, 0));
+    let mut store: *mut c_void = null_mut();
+    if qi(shell_link, &IID_IPROPERTY_STORE, &mut store) < 0 {
+        return;
+    }
+    let key = PropertyKey {
+        fmtid: PKEY_APP_USER_MODEL_ID_FMTID,
+        pid: 5,
+    };
+    let app_id = wide(APP_USER_MODEL_ID);
+    let variant = PropVariant {
+        vt: 31, // VT_LPWSTR
+        reserved1: 0,
+        reserved2: 0,
+        reserved3: 0,
+        value: [app_id.as_ptr(), null()],
+    };
+    // IPropertyStore::SetValue vtable 6, Commit vtable 7
+    type SetValue =
+        unsafe extern "system" fn(*mut c_void, *const PropertyKey, *const PropVariant) -> i32;
+    let set_value: SetValue = std::mem::transmute(com_call(store, 6));
+    if set_value(store, &key, &variant) >= 0 {
+        type Commit = unsafe extern "system" fn(*mut c_void) -> i32;
+        let commit: Commit = std::mem::transmute(com_call(store, 7));
+        commit(store);
+    }
+    release(store);
+}
+
+/// Tell Explorer/Search the shortcut changed so it is indexed now,
+/// not whenever the indexer next crawls the Start Menu.
+fn notify_shortcut_changed(link: &std::path::Path) {
+    unsafe {
+        let path = wide(&link.display().to_string());
+        // SHCNE_CREATE | SHCNE_UPDATEITEM, SHCNF_PATHW | FLUSHNOWAIT
+        for event in [0x0000_0002i32, 0x0000_2000] {
+            SHChangeNotify(
+                event,
+                0x0005 | 0x2000,
+                path.as_ptr() as *const c_void,
+                null(),
+            );
+        }
+    }
+}
+
+/// Create a .lnk via IShellLinkW + IPersistFile, manual COM, with
+/// icon location and AppUserModelID so Start Search shows the app
+/// with its logo instead of a generic file result.
 fn create_shortcut(link: &std::path::Path, target: &std::path::Path) -> bool {
+    if let Some(dir) = link.parent() {
+        if std::fs::create_dir_all(dir).is_err() {
+            return false;
+        }
+    }
     unsafe {
         // CLSID_ShellLink / IID_IShellLinkW / IID_IPersistFile
         let clsid = guid(0x00021401, 0x0000, 0x0000, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
@@ -3676,6 +3778,12 @@ fn create_shortcut(link: &std::path::Path, target: &std::path::Path) -> bool {
             let set_dir: SetText = std::mem::transmute(com_call(shell_link, 9));
             set_dir(shell_link, wide(&dir.display().to_string()).as_ptr());
         }
+        // SetIconLocation vtable 17: the exe's embedded wrench +
+        // screwdriver icon, so Search shows the logo, not generic.
+        type SetIcon = unsafe extern "system" fn(*mut c_void, *const u16, i32) -> i32;
+        let set_icon: SetIcon = std::mem::transmute(com_call(shell_link, 17));
+        set_icon(shell_link, wide(&target.display().to_string()).as_ptr(), 0);
+        set_shortcut_app_id(shell_link);
         // QueryInterface IPersistFile, Save vtable 6
         type QueryInterface =
             unsafe extern "system" fn(*mut c_void, *const [u8; 16], *mut *mut c_void) -> i32;
@@ -3690,7 +3798,104 @@ fn create_shortcut(link: &std::path::Path, target: &std::path::Path) -> bool {
         let save: Save = std::mem::transmute(com_call(persist, 6));
         let hr = save(persist, wide(&link.display().to_string()).as_ptr(), 1);
         release(persist);
-        hr >= 0
+        if hr >= 0 {
+            notify_shortcut_changed(link);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Read an existing shortcut's target path, if it has one.
+fn shortcut_target(link: &std::path::Path) -> Option<std::path::PathBuf> {
+    unsafe {
+        let clsid = guid(0x00021401, 0x0000, 0x0000, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+        let iid_link = guid(0x000214F9, 0x0000, 0x0000, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+        let iid_persist = guid(0x0000010B, 0x0000, 0x0000, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+        let mut shell_link: *mut c_void = null_mut();
+        if CoCreateInstance(&clsid, null_mut(), 1, &iid_link, &mut shell_link) < 0 {
+            return None;
+        }
+        type QueryInterface =
+            unsafe extern "system" fn(*mut c_void, *const [u8; 16], *mut *mut c_void) -> i32;
+        let qi: QueryInterface = std::mem::transmute(com_call(shell_link, 0));
+        let mut persist: *mut c_void = null_mut();
+        if qi(shell_link, &iid_persist, &mut persist) < 0 {
+            release(shell_link);
+            return None;
+        }
+        // IPersistFile::Load vtable 5
+        type Load = unsafe extern "system" fn(*mut c_void, *const u16, u32) -> i32;
+        let load: Load = std::mem::transmute(com_call(persist, 5));
+        let hr = load(persist, wide(&link.display().to_string()).as_ptr(), 0);
+        release(persist);
+        if hr < 0 {
+            release(shell_link);
+            return None;
+        }
+        // IShellLinkW::GetPath vtable 3
+        let mut buf = [0u16; 1024];
+        type GetPath =
+            unsafe extern "system" fn(*mut c_void, *mut u16, i32, *mut c_void, u32) -> i32;
+        let get_path: GetPath = std::mem::transmute(com_call(shell_link, 3));
+        let hr = get_path(
+            shell_link,
+            buf.as_mut_ptr(),
+            buf.len() as i32,
+            null_mut(),
+            0,
+        );
+        release(shell_link);
+        if hr < 0 {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        if len == 0 {
+            return None;
+        }
+        Some(std::path::PathBuf::from(String::from_utf16_lossy(
+            &buf[..len],
+        )))
+    }
+}
+
+/// Self-heal the Start Menu shortcut on every tray start: recreate
+/// it when missing (never installed, deleted, profile moved), when
+/// it points at a stale exe (Downloads extract, old install), or
+/// once per version after an update so icon/AppUserModelID upgrades
+/// land without a manual reinstall. Desktop shortcut is install-
+/// only; resurrecting a deleted Desktop icon would be rude.
+fn heal_start_menu_shortcut() {
+    let Some(link) = start_menu_shortcut() else {
+        return;
+    };
+    let installed = install_dir().join("nopilot.exe");
+    let target = if installed.exists() {
+        installed
+    } else if let Ok(current) = std::env::current_exe() {
+        current
+    } else {
+        return;
+    };
+    let marker = appdata_file("shortcut-version.txt");
+    let healed_for = std::fs::read_to_string(&marker).unwrap_or_default();
+    let current_target = shortcut_target(&link);
+    let stale = current_target.as_deref() != Some(target.as_path());
+    if !stale && healed_for.trim() == env!("CARGO_PKG_VERSION") {
+        return;
+    }
+    if create_shortcut(&link, &target) {
+        if let Some(dir) = marker.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(&marker, env!("CARGO_PKG_VERSION"));
+        startup_log(&format!(
+            "start menu shortcut healed to {}",
+            target.display()
+        ));
+    } else {
+        startup_log("start menu shortcut heal failed");
     }
 }
 
@@ -3725,7 +3930,10 @@ fn set_autostart_path(path: &std::path::Path) -> bool {
 /// and Desktop shortcuts, autostart at login, launch detached into the
 /// tray. No admin, no installer framework, uninstall is one command.
 pub fn install() -> i32 {
-    unsafe { CoInitializeEx(null_mut(), 2) };
+    unsafe {
+        SetCurrentProcessExplicitAppUserModelID(wide(APP_USER_MODEL_ID).as_ptr());
+        CoInitializeEx(null_mut(), 2)
+    };
     let current = match std::env::current_exe() {
         Ok(p) => p,
         Err(e) => {
@@ -3763,8 +3971,14 @@ pub fn install() -> i32 {
     } else {
         eprintln!("autostart registry write failed");
     }
+    let marker = appdata_file("shortcut-version.txt");
+    if let Some(dir) = marker.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(&marker, env!("CARGO_PKG_VERSION"));
     if launch_detached(&target) {
-        println!("NoPilot is in the tray. Hold the Copilot key and slide the pad edges.");
+        println!("NoPilot is in the tray and in Start Search: press Start, type NoPilot.");
+        println!("Hold the Copilot key and slide the pad edges.");
         0
     } else {
         eprintln!("launch failed; double-click {}", target.display());
@@ -3815,6 +4029,20 @@ mod guid_tests {
             text(&IID_IAUDIO_ENDPOINT_VOLUME),
             "5CDF2C82-841E-4546-9722-0CF74078229A"
         );
+    }
+
+    #[test]
+    fn shell_shortcut_guids_exact() {
+        // propsys.h IPropertyStore, propkey.h PKEY_AppUserModel_ID.
+        assert_eq!(
+            text(&IID_IPROPERTY_STORE),
+            "886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"
+        );
+        assert_eq!(
+            text(&PKEY_APP_USER_MODEL_ID_FMTID),
+            "9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"
+        );
+        assert_eq!(APP_USER_MODEL_ID, "AbelPrasad.NoPilot");
     }
 
     #[test]
