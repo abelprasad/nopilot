@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.2.2
+
+- Volume actually works: `IID_IMMDeviceEnumerator` had one wrong
+  byte (A74D for A746), so `CoCreateInstance` returned
+  E_NOINTERFACE (0x80004002) on every attempt and the overlay
+  honestly showed "Failed" while brightness worked. GUIDs are now
+  single constants with byte-exact tests. Selftest/probe print
+  `not-attempted` for COM steps after a failed step instead of a
+  misleading success.
+- Clutch continuity on real hardware: PTP lift reports often carry
+  no X/Y and were ignored, leaving the old slide alive so a regrab
+  at the opposite end restarted the level. Lift now clears the
+  slide with or without position, every HID report in a batch is
+  processed in order, and probe prints a gesture trace
+  (grab/switch/slide/lift with levels).
+- Side switch: crossing into the opposite edge strip without
+  lifting switches the active edge (left brightness to right
+  volume and back), re-anchored at the current finger position so
+  neither level jumps. Drifting through the center keeps the
+  grabbed edge.
+- New logo: amber wrench (brightness) and blue screwdriver
+  (volume) standing on a dark keycap tile, replacing the smiling
+  keycap. Tray/exe icon regenerated at 16-256px, 16px hand-snapped.
+
 ## 0.2.1
 
 - Volume chain hardened so the slider does not error in the first
