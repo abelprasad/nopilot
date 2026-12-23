@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.8
+
+- Regression fix for the multi-slot parser: tip switch and
+  confidence are HID button usages and are now read with
+  HidP_GetUsages instead of HidP_GetUsageValue, and if slot
+  parsing yields no positioned contact on some firmware the
+  parser falls back to the pre-0.2.5 legacy first-contact parse
+  (traced as parse-fallback) so sliders never go dead.
+
 ## 0.2.7
 
 - Cursor freeze and scroll swallow fixed at the hook layer: the
