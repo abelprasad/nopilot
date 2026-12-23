@@ -29,6 +29,7 @@ const WM_INPUT: u32 = 0x00FF;
 const WM_COMMAND: u32 = 0x0111;
 const WM_APP: u32 = 0x8000;
 const WM_TRAY: u32 = WM_APP + 1;
+pub const WM_RESTART_QUIT: u32 = WM_APP + 2;
 const WM_RBUTTONUP: u32 = 0x0205;
 const WM_LBUTTONUP: u32 = 0x0202;
 
@@ -269,6 +270,8 @@ extern "system" {
     fn DestroyMenu(menu: *mut c_void) -> BOOL;
     fn SetForegroundWindow(h: HWND) -> BOOL;
     fn GetConsoleWindow() -> HWND;
+    fn MessageBoxW(h: HWND, text: *const u16, caption: *const u16, ty: u32) -> i32;
+    fn PostMessageW(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> BOOL;
 }
 
 #[link(name = "gdi32")]
@@ -307,6 +310,52 @@ extern "system" {
     ) -> BOOL;
     fn CloseHandle(h: HANDLE) -> BOOL;
     fn GetModuleFileNameW(inst: HINSTANCE, buf: *mut u16, size: u32) -> u32;
+    fn AttachConsole(pid: u32) -> BOOL;
+    fn AllocConsole() -> BOOL;
+    fn SetStdHandle(which: i32, h: HANDLE) -> BOOL;
+    fn Sleep(ms: u32);
+    fn CreateProcessW(
+        app: *const u16,
+        cmd: *mut u16,
+        proc_attr: *mut c_void,
+        thread_attr: *mut c_void,
+        inherit: BOOL,
+        flags: u32,
+        env: *mut c_void,
+        dir: *const u16,
+        startup: *mut STARTUPINFOW,
+        info: *mut PROCESS_INFORMATION,
+    ) -> BOOL;
+}
+
+#[repr(C)]
+struct STARTUPINFOW {
+    cb: u32,
+    reserved: *mut u16,
+    desktop: *mut u16,
+    title: *mut u16,
+    x: u32,
+    y: u32,
+    x_size: u32,
+    y_size: u32,
+    x_count_chars: u32,
+    y_count_chars: u32,
+    fill_attribute: u32,
+    flags: u32,
+    show_window: u16,
+    reserved2_count: u16,
+    reserved2: *mut u8,
+    std_input: HANDLE,
+    std_output: HANDLE,
+    std_error: HANDLE,
+}
+
+#[repr(C)]
+struct PROCESS_INFORMATION {
+    process: HANDLE,
+    thread: HANDLE,
+    process_id: u32,
+    thread_id: u32,
 }
 
 #[link(name = "shell32")]
@@ -1722,9 +1771,9 @@ fn autostart(enabled: Option<bool>) -> bool {
                 ) == 0
             }
             Some(true) => {
-                let mut buf = [0u16; 512];
-                let n = GetModuleFileNameW(null_mut(), buf.as_mut_ptr(), 512);
-                let path = String::from_utf16_lossy(&buf[..n as usize]);
+                let path = std::env::current_exe()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default();
                 let value = wide(&format!("\"{path}\""));
                 RegSetValueExW(
                     key,
@@ -1764,6 +1813,11 @@ fn tray_menu(hwnd: HWND) {
             .as_ptr(),
         );
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, 4, wide("Check for updates").as_ptr());
+        if crate::update::has_backup() {
+            AppendMenuW(menu, MF_STRING, 5, wide("Rollback to previous").as_ptr());
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, 3, wide("Exit NoPilot").as_ptr());
         let mut pt = POINT::default();
         GetCursorPos(&mut pt);
@@ -1795,6 +1849,8 @@ fn tray_menu(hwnd: HWND) {
                 tray(hwnd, false);
                 PostQuitMessage(0);
             }
+            4 => crate::update::tray_check(hwnd as usize),
+            5 => crate::update::tray_rollback(hwnd as usize),
             _ => {}
         }
     }
@@ -1804,6 +1860,12 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
     match m {
         WM_INPUT => {
             handle_raw_input(l);
+            0
+        }
+        WM_RESTART_QUIT => {
+            // Updater launched the new version; leave the tray cleanly.
+            tray(h, false);
+            PostQuitMessage(0);
             0
         }
         WM_TRAY => {
@@ -1848,14 +1910,20 @@ pub fn run(probe: bool) -> i32 {
     unsafe {
         CoInitializeEx(null_mut(), 2); // COINIT_APARTMENTTHREADED
         if !probe {
-            CreateMutexW(null_mut(), 0, wide("NoPilotSingleInstance").as_ptr());
-            if GetLastError() == ERROR_ALREADY_EXISTS {
-                eprintln!("NoPilot already running.");
-                return 1;
-            }
-            let console = GetConsoleWindow();
-            if !console.is_null() {
-                ShowWindow(console, SW_HIDE);
+            // GUI subsystem: no console exists to hide. The mutex also
+            // covers restart-after-update, where the old process is
+            // still exiting; wait briefly for it to release.
+            let mut waited = 0;
+            loop {
+                CreateMutexW(null_mut(), 0, wide("NoPilotSingleInstance").as_ptr());
+                if GetLastError() != ERROR_ALREADY_EXISTS {
+                    break;
+                }
+                if waited >= 50 {
+                    return 1; // already running in the tray
+                }
+                Sleep(100);
+                waited += 1;
             }
         }
         let inst = GetModuleHandleW(null());
@@ -1987,4 +2055,225 @@ pub fn run(probe: bool) -> i32 {
         DestroyWindow(hwnd);
         0
     }
+}
+
+// ---------- console attach, detached launch, install ----------
+
+/// CLI subcommands under the GUI subsystem: borrow the parent terminal
+/// (PowerShell/cmd) so output is visible. Falls back to a fresh console
+/// when double-clicked with arguments via a shortcut.
+pub fn attach_console() {
+    unsafe {
+        if AttachConsole(u32::MAX) == 0 {
+            // ATTACH_PARENT_PROCESS failed: no parent console.
+            AllocConsole();
+        }
+        // Point std handles at the console we just attached to; the
+        // GUI-subsystem process started with invalid ones.
+        for (which, name) in [(-11i32, "CONOUT$"), (-12i32, "CONOUT$"), (-10i32, "CONIN$")] {
+            let access = if which == -10 {
+                GENERIC_READ
+            } else {
+                GENERIC_WRITE
+            };
+            let h = CreateFileW(
+                wide(name).as_ptr(),
+                access,
+                0x1 | 0x2,
+                null_mut(),
+                3,
+                0,
+                null_mut(),
+            );
+            if h as isize != -1 {
+                SetStdHandle(which, h);
+            }
+        }
+    }
+}
+
+/// Launch an exe fully detached: no console, survives this process.
+pub fn launch_detached(path: &std::path::Path) -> bool {
+    unsafe {
+        let mut startup: STARTUPINFOW = std::mem::zeroed();
+        startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        let mut info: PROCESS_INFORMATION = std::mem::zeroed();
+        let mut cmd = wide(&format!("\"{}\"", path.display()));
+        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        let ok = CreateProcessW(
+            null(),
+            cmd.as_mut_ptr(),
+            null_mut(),
+            null_mut(),
+            0,
+            0x0000_0008 | 0x0000_0200,
+            null_mut(),
+            null(),
+            &mut startup,
+            &mut info,
+        );
+        if ok != 0 {
+            CloseHandle(info.process);
+            CloseHandle(info.thread);
+        }
+        ok != 0
+    }
+}
+
+pub fn install_dir() -> std::path::PathBuf {
+    let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| ".".into());
+    std::path::PathBuf::from(base).join("NoPilot")
+}
+
+fn shortcut_paths() -> Vec<std::path::PathBuf> {
+    let mut paths = Vec::new();
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        paths.push(
+            std::path::PathBuf::from(appdata)
+                .join(r"Microsoft\Windows\Start Menu\Programs\NoPilot.lnk"),
+        );
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        paths.push(std::path::PathBuf::from(profile).join(r"Desktop\NoPilot.lnk"));
+    }
+    paths
+}
+
+/// Create a .lnk via IShellLinkW + IPersistFile, manual COM.
+fn create_shortcut(link: &std::path::Path, target: &std::path::Path) -> bool {
+    unsafe {
+        // CLSID_ShellLink / IID_IShellLinkW / IID_IPersistFile
+        let clsid = guid(0x00021401, 0x0000, 0x0000, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+        let iid_link = guid(0x000214F9, 0x0000, 0x0000, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+        let iid_persist = guid(0x0000010B, 0x0000, 0x0000, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+        let mut shell_link: *mut c_void = null_mut();
+        if CoCreateInstance(&clsid, null_mut(), 1, &iid_link, &mut shell_link) < 0 {
+            return false;
+        }
+        // IShellLinkW::SetPath vtable 20, SetDescription 7, SetWorkingDirectory 9
+        type SetText = unsafe extern "system" fn(*mut c_void, *const u16) -> i32;
+        let set_path: SetText = std::mem::transmute(com_call(shell_link, 20));
+        let hr = set_path(shell_link, wide(&target.display().to_string()).as_ptr());
+        if hr < 0 {
+            release(shell_link);
+            return false;
+        }
+        let set_desc: SetText = std::mem::transmute(com_call(shell_link, 7));
+        set_desc(
+            shell_link,
+            wide("NoPilot: put the Copilot key to work").as_ptr(),
+        );
+        if let Some(dir) = target.parent() {
+            let set_dir: SetText = std::mem::transmute(com_call(shell_link, 9));
+            set_dir(shell_link, wide(&dir.display().to_string()).as_ptr());
+        }
+        // QueryInterface IPersistFile, Save vtable 6
+        type QueryInterface =
+            unsafe extern "system" fn(*mut c_void, *const [u8; 16], *mut *mut c_void) -> i32;
+        let qi: QueryInterface = std::mem::transmute(com_call(shell_link, 0));
+        let mut persist: *mut c_void = null_mut();
+        let hr = qi(shell_link, &iid_persist, &mut persist);
+        release(shell_link);
+        if hr < 0 {
+            return false;
+        }
+        type Save = unsafe extern "system" fn(*mut c_void, *const u16, i32) -> i32;
+        let save: Save = std::mem::transmute(com_call(persist, 6));
+        let hr = save(persist, wide(&link.display().to_string()).as_ptr(), 1);
+        release(persist);
+        hr >= 0
+    }
+}
+
+fn set_autostart_path(path: &std::path::Path) -> bool {
+    unsafe {
+        let mut key: *mut c_void = null_mut();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER as *mut c_void,
+            wide(RUN_KEY).as_ptr(),
+            0,
+            0xF003F,
+            &mut key,
+        ) != 0
+        {
+            return false;
+        }
+        let value = wide(&format!("\"{}\"", path.display()));
+        let ok = RegSetValueExW(
+            key,
+            wide("NoPilot").as_ptr(),
+            0,
+            1,
+            value.as_ptr() as *const u8,
+            (value.len() * 2) as u32,
+        ) == 0;
+        RegCloseKey(key);
+        ok
+    }
+}
+
+/// `nopilot install`: copy self to %LOCALAPPDATA%\NoPilot, Start Menu
+/// and Desktop shortcuts, autostart at login, launch detached into the
+/// tray. No admin, no installer framework, uninstall is one command.
+pub fn install() -> i32 {
+    unsafe { CoInitializeEx(null_mut(), 2) };
+    let current = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("cannot find own exe: {e}");
+            return 1;
+        }
+    };
+    let dir = install_dir();
+    let target = dir.join("nopilot.exe");
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        eprintln!("cannot create {}: {e}", dir.display());
+        return 1;
+    }
+    if current != target {
+        if let Err(e) = std::fs::copy(&current, &target) {
+            eprintln!(
+                "copy to {} failed: {e} (exit the tray app first if it is running from there)",
+                target.display()
+            );
+            return 1;
+        }
+        println!("installed {}", target.display());
+    } else {
+        println!("already running from {}", target.display());
+    }
+    for link in shortcut_paths() {
+        if create_shortcut(&link, &target) {
+            println!("shortcut {}", link.display());
+        } else {
+            eprintln!("shortcut failed: {}", link.display());
+        }
+    }
+    if set_autostart_path(&target) {
+        println!("autostart enabled (HKCU Run)");
+    } else {
+        eprintln!("autostart registry write failed");
+    }
+    if launch_detached(&target) {
+        println!("NoPilot is in the tray. Hold the Copilot key and slide the pad edges.");
+        0
+    } else {
+        eprintln!("launch failed; double-click {}", target.display());
+        1
+    }
+}
+
+pub fn uninstall() -> i32 {
+    for link in shortcut_paths() {
+        if std::fs::remove_file(&link).is_ok() {
+            println!("removed {}", link.display());
+        }
+    }
+    autostart(Some(false));
+    println!("autostart disabled");
+    println!(
+        "exit NoPilot from the tray, then delete {} to finish",
+        install_dir().display()
+    );
+    0
 }
