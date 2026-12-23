@@ -47,8 +47,9 @@
   .fine{color:var(--muted);font-size:14px}
   .shot{display:flex;justify-content:center;gap:22px;flex-wrap:wrap;margin:52px 0 8px}
   .shot figure{background:var(--panel);border:1px solid var(--line);
-    border-radius:24px;padding:18px;box-shadow:0 30px 70px rgba(0,0,0,.55)}
-  .shot img{width:280px;max-width:78vw;display:block;border-radius:14px}
+    border-radius:24px;padding:18px;box-shadow:0 30px 70px rgba(0,0,0,.55);
+    flex:0 1 316px;min-width:0}
+  .shot img{width:280px;max-width:100%;height:auto;display:block;border-radius:14px}
   .shot figcaption{color:var(--muted);font-size:14px;text-align:center;padding-top:14px}
   section{margin-top:96px}
   h2{font-size:clamp(32px,4.6vw,46px);letter-spacing:-.025em;line-height:1.1;margin-bottom:14px}
@@ -120,7 +121,7 @@
 
   <section id="features">
     <h2>Simple sliders,<br>colorful rings.</h2>
-    <p class="lede">Two thin sliders, stats in rings, WiFi under.
+    <p class="lede">Two thin sliders, stats in rings, WiFi, Bluetooth, and uptime under.
       Nothing to read twice.</p>
     <div class="grid">
       <div class="card">
@@ -133,7 +134,7 @@
       <div class="card">
         <div class="ring" style="background:conic-gradient(#bf5af2 0 23%,#3d2848 23% 100%)"></div>
         <h3>Stats at a glance</h3>
-        <p>CPU, memory, and battery in colorful rings, WiFi under.
+        <p>CPU, memory, and battery in colorful rings. WiFi, Bluetooth, and uptime under.
           Sampled only while the overlay is visible. Idle cost is a
           message loop and two hooks.</p>
       </div>
