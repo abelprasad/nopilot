@@ -402,10 +402,6 @@ extern "system" {
     fn GlobalMemoryStatusEx(buf: *mut MEMORYSTATUSEX) -> BOOL;
     fn GetSystemPowerStatus(buf: *mut SYSTEM_POWER_STATUS) -> BOOL;
     fn GetTickCount64() -> u64;
-    fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> HANDLE;
-    fn Process32FirstW(snapshot: HANDLE, entry: *mut PROCESSENTRY32W) -> BOOL;
-    fn Process32NextW(snapshot: HANDLE, entry: *mut PROCESSENTRY32W) -> BOOL;
-    fn OpenProcess(access: u32, inherit: BOOL, pid: u32) -> HANDLE;
     fn CreateProcessW(
         app: *const u16,
         cmd: *mut u16,
@@ -448,49 +444,6 @@ struct PROCESS_INFORMATION {
     thread: HANDLE,
     process_id: u32,
     thread_id: u32,
-}
-
-#[repr(C)]
-struct PROCESSENTRY32W {
-    size: u32,
-    usage: u32,
-    pid: u32,
-    default_heap_id: usize,
-    module_id: u32,
-    threads: u32,
-    parent_pid: u32,
-    priority: i32,
-    flags: u32,
-    exe_file: [u16; 260],
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct PROCESS_MEMORY_COUNTERS {
-    cb: u32,
-    page_fault_count: u32,
-    peak_working_set: usize,
-    working_set: usize,
-    quota_peak_paged_pool: usize,
-    quota_paged_pool: usize,
-    quota_peak_non_paged_pool: usize,
-    quota_non_paged_pool: usize,
-    pagefile_usage: usize,
-    peak_pagefile_usage: usize,
-}
-
-#[link(name = "psapi")]
-extern "system" {
-    fn GetProcessMemoryInfo(
-        process: HANDLE,
-        counters: *mut PROCESS_MEMORY_COUNTERS,
-        cb: u32,
-    ) -> BOOL;
-}
-
-#[link(name = "iphlpapi")]
-extern "system" {
-    fn GetIfTable(table: *mut u8, size: *mut u32, order: BOOL) -> u32;
 }
 
 #[link(name = "shell32")]
@@ -1189,100 +1142,10 @@ struct Stats {
     charging: bool,
     wifi_ssid: String,
     wifi_signal: Option<u32>,
-    // Detailed bezel only, sampled only while expanded. These are
-    // unique facts, never repeats of the compact row.
-    temp_c: Option<i32>,
-    net_down_kbps: Option<u64>,
-    net_up_kbps: Option<u64>,
-    top_process: String,
-    top_process_mb: u64,
-}
-
-/// Sum in/out octets across connected non-loopback interfaces.
-/// MIB_IFROW is 860 bytes; offsets are the documented layout.
-fn network_octets() -> Option<(u64, u64)> {
-    unsafe {
-        let mut size = 0u32;
-        GetIfTable(null_mut(), &mut size, 0);
-        if size == 0 || size > 1_000_000 {
-            return None;
-        }
-        let mut buf = vec![0u8; size as usize];
-        if GetIfTable(buf.as_mut_ptr(), &mut size, 0) != 0 {
-            return None;
-        }
-        let count = u32::from_le_bytes(buf[0..4].try_into().ok()?) as usize;
-        let (mut down, mut up) = (0u64, 0u64);
-        for i in 0..count.min(64) {
-            let row = 4 + i * 860;
-            if row + 860 > buf.len() {
-                break;
-            }
-            let get =
-                |off: usize| u32::from_le_bytes(buf[row + off..row + off + 4].try_into().unwrap());
-            let if_type = get(516);
-            let oper_status = get(540);
-            if if_type == 24 || oper_status != 1 {
-                continue; // loopback or not connected
-            }
-            down += get(548) as u64;
-            up += get(572) as u64;
-        }
-        Some((down, up))
-    }
-}
-
-/// Largest working-set process, name + MB. Snapshot only while the
-/// detailed bezel is expanded, at most once a second.
-fn top_process() -> (String, u64) {
-    unsafe {
-        let snapshot = CreateToolhelp32Snapshot(0x2, 0); // SNAPPROCESS
-        if snapshot.is_null() || snapshot as isize == -1 {
-            return (String::new(), 0);
-        }
-        let mut entry = PROCESSENTRY32W {
-            size: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            usage: 0,
-            pid: 0,
-            default_heap_id: 0,
-            module_id: 0,
-            threads: 0,
-            parent_pid: 0,
-            priority: 0,
-            flags: 0,
-            exe_file: [0; 260],
-        };
-        let mut best = (String::new(), 0u64);
-        let mut ok = Process32FirstW(snapshot, &mut entry);
-        while ok != 0 {
-            if entry.pid > 4 {
-                // QUERY_LIMITED_INFORMATION | VM_READ
-                let process = OpenProcess(0x1010, 0, entry.pid);
-                if !process.is_null() {
-                    let mut counters = PROCESS_MEMORY_COUNTERS {
-                        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-                        ..Default::default()
-                    };
-                    if GetProcessMemoryInfo(
-                        process,
-                        &mut counters,
-                        std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-                    ) != 0
-                    {
-                        let mb = (counters.working_set / 1_048_576) as u64;
-                        if mb > best.1 {
-                            let len = entry.exe_file.iter().position(|c| *c == 0).unwrap_or(260);
-                            best = (String::from_utf16_lossy(&entry.exe_file[..len]), mb);
-                        }
-                    }
-                    CloseHandle(process);
-                }
-            }
-            ok = Process32NextW(snapshot, &mut entry);
-        }
-        CloseHandle(snapshot);
-        best
-    }
+    // Detailed bezel only unique row. Compact already covers
+    // CPU, memory, charging/battery, and WiFi.
+    uptime_h: u64,
+    uptime_m: u64,
 }
 
 fn wifi_current() -> (String, Option<u32>) {
@@ -1705,52 +1568,6 @@ fn wmi_get_u8(obj: *mut c_void, property: &str) -> Option<u8> {
         VariantClear(&mut var);
         value
     }
-}
-
-fn wmi_get_u32(obj: *mut c_void, property: &str) -> Option<u32> {
-    unsafe {
-        type Get = unsafe extern "system" fn(
-            *mut c_void,
-            *mut u16,
-            i32,
-            *mut Variant,
-            *mut i32,
-            *mut i32,
-        ) -> i32;
-        let f: Get = std::mem::transmute(com_call(obj, 4));
-        let name = bstr(property);
-        let mut var = Variant {
-            vt: 0,
-            reserved: [0; 3],
-            val: [0; 16],
-        };
-        let hr = f(obj, name, 0, &mut var, null_mut(), null_mut());
-        SysFreeString(name);
-        let value = if hr >= 0 {
-            match var.vt {
-                19 => Some(u32::from_le_bytes(var.val[0..4].try_into().ok()?)),
-                18 => Some(u16::from_le_bytes(var.val[0..2].try_into().ok()?) as u32),
-                17 => Some(var.val[0] as u32),
-                3 => Some(i32::from_le_bytes(var.val[0..4].try_into().ok()?) as u32),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        VariantClear(&mut var);
-        value
-    }
-}
-
-/// ACPI thermal zone, tenths of Kelvin. Best effort: many laptops
-/// expose nothing here without vendor drivers, then it shows --.
-fn temperature_c() -> Option<i32> {
-    let obj = wmi_first_instance("MSAcpi_ThermalZoneTemperature").ok()?;
-    let tenths_k = wmi_get_u32(obj, "CurrentTemperature");
-    unsafe { release(obj) };
-    tenths_k
-        .map(|v| (v as i32 - 2732) / 10)
-        .filter(|v| (0..=120).contains(v))
 }
 
 fn wmi_brightness_current() -> Result<u8, String> {
@@ -2214,7 +2031,6 @@ struct State {
     stats: Stats,
     stats_at_ms: u64,
     cpu_prev: Option<(u64, u64, u64)>, // idle, kernel, user
-    net_prev: Option<(u64, u64, u64)>, // down, up, at_ms
     // Finger on top-center of the pad: detailed bezel expanded.
     bezel: bool,
     // Overlay fade-out step after disarm; 0 = not fading.
@@ -2249,7 +2065,7 @@ fn state() -> &'static mut State {
     unsafe { (*addr_of_mut!(STATE)).as_mut().expect("state") }
 }
 
-/// Sample compact CPU/RAM/battery/WiFi, plus bezel detail. Called on arm and at most
+/// Sample compact CPU/memory/battery/WiFi, plus uptime. Called on arm and at most
 /// once a second while armed; never while idle.
 fn sample_stats(force: bool) {
     let st = state();
@@ -2300,25 +2116,9 @@ fn sample_stats(force: bool) {
         let (ssid, signal) = wifi_current();
         st.stats.wifi_ssid = ssid;
         st.stats.wifi_signal = signal;
-        // Detailed bezel facts only while expanded: temperature,
-        // network throughput, top process. Nothing here repeats
-        // the compact CPU/RAM/battery/WiFi row.
-        if st.bezel {
-            st.stats.temp_c = temperature_c();
-            if let Some((down, up)) = network_octets() {
-                if let Some((pd, pu, at)) = st.net_prev {
-                    let secs = ((now.saturating_sub(at)) as f64 / 1000.0).max(0.1);
-                    st.stats.net_down_kbps =
-                        Some((down.wrapping_sub(pd) as f64 / secs / 1024.0) as u64);
-                    st.stats.net_up_kbps =
-                        Some((up.wrapping_sub(pu) as f64 / secs / 1024.0) as u64);
-                }
-                st.net_prev = Some((down, up, now));
-            }
-            let (name, mb) = top_process();
-            st.stats.top_process = name;
-            st.stats.top_process_mb = mb;
-        }
+        let up = now / 1000;
+        st.stats.uptime_h = up / 3600;
+        st.stats.uptime_m = (up % 3600) / 60;
     }
 }
 
@@ -2330,7 +2130,7 @@ fn resize_overlay() {
         return;
     }
     let screen_w = unsafe { GetSystemMetrics(0) };
-    let height = if st.bezel { 292 } else { 200 };
+    let height = if st.bezel { 244 } else { 200 };
     unsafe {
         // SWP_NOZORDER | SWP_NOACTIVATE
         SetWindowPos(
@@ -2979,7 +2779,7 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
         const BLUE: u32 = 0x00FF_840A; // #0A84FF
         const GREEN: u32 = 0x0058_D130; // #30D158
         const RED: u32 = 0x003A_45FF; // #FF453A
-        let height = if st.bezel { 292 } else { 200 };
+        let height = if st.bezel { 244 } else { 200 };
         let bg = CreateSolidBrush(BG);
         let full = RECT {
             left: 0,
@@ -3157,8 +2957,16 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
         };
         let cols = [
             ("CPU", cpu, TEXT1),
-            ("RAM", format!("{}%", st.stats.ram_pct), TEXT1),
-            ("Battery", batt, batt_color),
+            ("Memory", format!("{}%", st.stats.ram_pct), TEXT1),
+            (
+                if st.stats.charging {
+                    "Charging"
+                } else {
+                    "Battery"
+                },
+                batt,
+                batt_color,
+            ),
         ];
         for (i, (caption, value, color)) in cols.iter().enumerate() {
             let x = 20 + i as i32 * 80;
@@ -3195,30 +3003,10 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
             };
             FillRect(hdc, &hair, line_brush);
             DeleteObject(line_brush);
-            let details = [
-                (
-                    "Temp",
-                    st.stats
-                        .temp_c
-                        .map(|v| format!("{v} C"))
-                        .unwrap_or_else(|| "--".into()),
-                ),
-                (
-                    "Network",
-                    match (st.stats.net_down_kbps, st.stats.net_up_kbps) {
-                        (Some(d), Some(u)) => format!("down {d}  up {u} KB/s"),
-                        _ => "--".into(),
-                    },
-                ),
-                (
-                    "Top process",
-                    if st.stats.top_process.is_empty() {
-                        "--".into()
-                    } else {
-                        format!("{}  {} MB", st.stats.top_process, st.stats.top_process_mb)
-                    },
-                ),
-            ];
+            let details = [(
+                "Uptime",
+                format!("{}h {:02}m", st.stats.uptime_h, st.stats.uptime_m),
+            )];
             for (i, (label, value)) in details.iter().enumerate() {
                 let y = 204 + i as i32 * 24;
                 draw(label, 20, y, 120, y + 24, font_caption, TEXT2, false);
@@ -3636,7 +3424,6 @@ pub fn run(probe: bool) -> i32 {
             stats: Stats::default(),
             stats_at_ms: 0,
             cpu_prev: None,
-            net_prev: None,
             bezel: false,
             fade_step: 0,
             wmi_services: null_mut(),
