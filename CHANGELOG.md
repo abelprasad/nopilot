@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.4
+
+- Apple-polished overlay (Opus spec + separate review): neutral
+  until touched, only the active row gets color (amber brightness,
+  blue volume), MDL2 icons, stat columns CPU/Memory/Battery with
+  charging-green and low-battery-red, WiFi row, hairlines, 280x200
+  compact / 280x292 bezel, Segoe UI Semibold values, alpha 255.
+- Cursor actually freezes while Copilot is held: ClipCursor pins
+  it to the saved position on arm and releases on disarm; the
+  mouse hook now swallows movement too, not just clicks/wheel.
+  Previously the cursor wandered while sliding.
+
 ## 0.2.3
 
 - Stats in the overlay: hold Copilot and the flyout shows compact
