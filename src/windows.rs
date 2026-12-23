@@ -515,6 +515,21 @@ fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> [u8; 16] {
 const E_RENDER: u32 = 0;
 const E_CONSOLE: u32 = 0;
 const E_MULTIMEDIA: u32 = 1;
+
+// Core Audio GUIDs, exact bytes from mmdeviceapi.h / endpointvolume.h.
+// One wrong byte here is E_NOINTERFACE (0x80004002) at CoCreateInstance
+// with every later step never attempted: IID_IMMDeviceEnumerator is
+// {A95664D2-9614-4F35-A746-DE8DB63617E6}, A746 not A74D. The byte
+// arrays are asserted in tests so a typo cannot ship silently again.
+const CLSID_MMDEVICE_ENUMERATOR: [u8; 16] = [
+    0x95, 0x03, 0xDE, 0xBC, 0x2F, 0xE5, 0x7C, 0x46, 0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E,
+];
+const IID_IMMDEVICE_ENUMERATOR: [u8; 16] = [
+    0xD2, 0x64, 0x56, 0xA9, 0x14, 0x96, 0x35, 0x4F, 0xA7, 0x46, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6,
+];
+const IID_IAUDIO_ENDPOINT_VOLUME: [u8; 16] = [
+    0x82, 0x2C, 0xDF, 0x5C, 0x1E, 0x84, 0x46, 0x45, 0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A,
+];
 /// CLSCTX_ALL. Microsoft's Core Audio samples activate with this; a
 /// narrower context can fail Activate on some builds, which reads as
 /// "overlay moves, volume does not".
@@ -535,7 +550,20 @@ unsafe fn release(obj: *mut c_void) {
 
 /// One COM step's HRESULT, kept so probe can name the failing step
 /// instead of the overlay moving while nothing changes.
-#[derive(Default)]
+/// Sentinel for a COM step that was never attempted because an
+/// earlier step failed. Printing the default 0 there read as
+/// "default=success activate=success get=success" next to a failed
+/// create, which sent diagnosis in the wrong direction.
+const HR_NOT_ATTEMPTED: i32 = i32::MIN;
+
+fn hr_text(hr: i32) -> String {
+    if hr == HR_NOT_ATTEMPTED {
+        "not-attempted".to_string()
+    } else {
+        format!("0x{:08X}", hr as u32)
+    }
+}
+
 struct VolDiag {
     role: u32,
     hr_create: i32,
@@ -548,6 +576,24 @@ struct VolDiag {
     device_id: String,
     friendly_name: String,
     step: Option<(u32, u32)>,
+}
+
+impl Default for VolDiag {
+    fn default() -> Self {
+        Self {
+            role: 0,
+            hr_create: HR_NOT_ATTEMPTED,
+            hr_default: HR_NOT_ATTEMPTED,
+            hr_activate: HR_NOT_ATTEMPTED,
+            hr_get: HR_NOT_ATTEMPTED,
+            hr_mute: HR_NOT_ATTEMPTED,
+            level: None,
+            muted: None,
+            device_id: String::new(),
+            friendly_name: String::new(),
+            step: None,
+        }
+    }
 }
 
 /// PKEY_Device_FriendlyName via IPropertyStore, so probe/selftest can
@@ -597,28 +643,15 @@ unsafe fn device_friendly_name(device: *mut c_void) -> String {
 }
 
 unsafe fn endpoint_volume(role: u32, diag: &mut VolDiag) -> *mut c_void {
-    // CLSID_MMDeviceEnumerator / IID_IMMDeviceEnumerator
-    let clsid = guid(
-        0xBCDE0395,
-        0xE52F,
-        0x467C,
-        [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E],
-    );
-    let iid_enum = guid(
-        0xA95664D2,
-        0x9614,
-        0x4F35,
-        [0xA7, 0x4D, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6],
-    );
-    let iid_vol = guid(
-        0x5CDF2C82,
-        0x841E,
-        0x4546,
-        [0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A],
-    );
     diag.role = role;
     let mut enumerator: *mut c_void = null_mut();
-    diag.hr_create = CoCreateInstance(&clsid, null_mut(), CLSCTX_ALL, &iid_enum, &mut enumerator);
+    diag.hr_create = CoCreateInstance(
+        &CLSID_MMDEVICE_ENUMERATOR,
+        null_mut(),
+        CLSCTX_ALL,
+        &IID_IMMDEVICE_ENUMERATOR,
+        &mut enumerator,
+    );
     if diag.hr_create < 0 {
         return null_mut();
     }
@@ -655,7 +688,13 @@ unsafe fn endpoint_volume(role: u32, diag: &mut VolDiag) -> *mut c_void {
     ) -> i32;
     let f: Activate = std::mem::transmute(com_call(device, 3));
     let mut vol: *mut c_void = null_mut();
-    diag.hr_activate = f(device, &iid_vol, CLSCTX_ALL, null_mut(), &mut vol);
+    diag.hr_activate = f(
+        device,
+        &IID_IAUDIO_ENDPOINT_VOLUME,
+        CLSCTX_ALL,
+        null_mut(),
+        &mut vol,
+    );
     release(device);
     if diag.hr_activate < 0 {
         return null_mut();
@@ -716,7 +755,7 @@ fn volume_set_role(role: u32, level: f32) -> i32 {
         if vol.is_null() {
             return [diag.hr_create, diag.hr_default, diag.hr_activate]
                 .into_iter()
-                .find(|&hr| hr < 0)
+                .find(|&hr| hr < 0 && hr != HR_NOT_ATTEMPTED)
                 .unwrap_or(-1);
         }
         // SetMute(false) vtable 14
@@ -897,26 +936,15 @@ fn volume_set(level: f32) -> i32 {
 /// role pointing at an unexpected device is visible in one paste.
 fn probe_audio_endpoints() {
     unsafe {
-        let clsid = guid(
-            0xBCDE0395,
-            0xE52F,
-            0x467C,
-            [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E],
-        );
-        let iid_enum = guid(
-            0xA95664D2,
-            0x9614,
-            0x4F35,
-            [0xA7, 0x4D, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6],
-        );
-        let iid_vol = guid(
-            0x5CDF2C82,
-            0x841E,
-            0x4546,
-            [0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A],
-        );
         let mut enumerator: *mut c_void = null_mut();
-        if CoCreateInstance(&clsid, null_mut(), CLSCTX_ALL, &iid_enum, &mut enumerator) < 0 {
+        if CoCreateInstance(
+            &CLSID_MMDEVICE_ENUMERATOR,
+            null_mut(),
+            CLSCTX_ALL,
+            &IID_IMMDEVICE_ENUMERATOR,
+            &mut enumerator,
+        ) < 0
+        {
             println!("audio endpoints: enumerator create failed");
             return;
         }
@@ -966,7 +994,13 @@ fn probe_audio_endpoints() {
             ) -> i32;
             let f: Activate = std::mem::transmute(com_call(device, 3));
             let mut vol: *mut c_void = null_mut();
-            let hr = f(device, &iid_vol, CLSCTX_ALL, null_mut(), &mut vol);
+            let hr = f(
+                device,
+                &IID_IAUDIO_ENDPOINT_VOLUME,
+                CLSCTX_ALL,
+                null_mut(),
+                &mut vol,
+            );
             let mut level_text = format!("activate hr=0x{:08X}", hr as u32);
             if hr >= 0 {
                 type Get = unsafe extern "system" fn(*mut c_void, *mut f32) -> i32;
@@ -1561,16 +1595,16 @@ fn log_volume_failure(target: f32, hr: i32) {
     for (label, role) in [("multimedia", E_MULTIMEDIA), ("console", E_CONSOLE)] {
         let d = volume_probe(role);
         text += &format!(
-            "{label}: level={:?} muted={:?} step={:?} name={} device={} create=0x{:08X} default=0x{:08X} activate=0x{:08X} get=0x{:08X}\n",
+            "{label}: level={:?} muted={:?} step={:?} name={} device={} create={} default={} activate={} get={}\n",
             d.level.map(|v| format!("{:.0}%", v * 100.0)),
             d.muted,
             d.step,
             d.friendly_name,
             d.device_id,
-            d.hr_create as u32,
-            d.hr_default as u32,
-            d.hr_activate as u32,
-            d.hr_get as u32,
+            hr_text(d.hr_create),
+            hr_text(d.hr_default),
+            hr_text(d.hr_activate),
+            hr_text(d.hr_get),
         );
     }
     text += "Run: nopilot selftest (copies a full report to the clipboard)\n";
@@ -1593,15 +1627,15 @@ pub fn selftest() -> i32 {
     for (label, role) in [("multimedia", E_MULTIMEDIA), ("console", E_CONSOLE)] {
         let d = volume_probe(role);
         out += &format!(
-            "volume {label}: name={} level={:?} muted={:?} step={:?}\n  create=0x{:08X} default=0x{:08X} activate=0x{:08X} get=0x{:08X} device={}\n",
+            "volume {label}: name={} level={:?} muted={:?} step={:?}\n  create={} default={} activate={} get={} device={}\n",
             if d.friendly_name.is_empty() { "(unknown)" } else { &d.friendly_name },
             d.level.map(|v| format!("{:.0}%", v * 100.0)),
             d.muted,
             d.step,
-            d.hr_create as u32,
-            d.hr_default as u32,
-            d.hr_activate as u32,
-            d.hr_get as u32,
+            hr_text(d.hr_create),
+            hr_text(d.hr_default),
+            hr_text(d.hr_activate),
+            hr_text(d.hr_get),
             if d.device_id.is_empty() { "(none)" } else { &d.device_id },
         );
         if let Some(level) = d.level {
@@ -1698,11 +1732,11 @@ fn probe_diagnostics() {
     for (label, role) in [("console", E_CONSOLE), ("multimedia", E_MULTIMEDIA)] {
         let d = volume_probe(role);
         println!(
-            "volume {label}: create=0x{:08X} default=0x{:08X} activate=0x{:08X} get=0x{:08X} level={:?} muted={:?} step={:?} name={} device={}",
-            d.hr_create as u32,
-            d.hr_default as u32,
-            d.hr_activate as u32,
-            d.hr_get as u32,
+            "volume {label}: create={} default={} activate={} get={} level={:?} muted={:?} step={:?} name={} device={}",
+            hr_text(d.hr_create),
+            hr_text(d.hr_default),
+            hr_text(d.hr_activate),
+            hr_text(d.hr_get),
             d.level.map(|v| format!("{:.0}%", v * 100.0)),
             d.muted,
             d.step,
@@ -1814,6 +1848,8 @@ fn apply(effect: Effect) {
         Effect::Armed => unsafe {
             st.fade_step = 0;
             st.active_edge = None;
+            st.brightness_failed = false;
+            st.volume_failed = false;
             if !st.overlay.is_null() {
                 KillTimer(st.overlay, 1);
                 SetLayeredWindowAttributes(st.overlay, 0, 242, LWA_ALPHA);
@@ -2046,40 +2082,77 @@ fn handle_raw_input(l: LPARAM) {
     let device = usize::from_le_bytes(buf[8..16].try_into().unwrap()) as HANDLE;
     let size_hid = u32::from_le_bytes(buf[24..28].try_into().unwrap()) as usize;
     let count = u32::from_le_bytes(buf[28..32].try_into().unwrap()) as usize;
-    if size_hid == 0 || 32 + size_hid > buf.len() {
+    if size_hid == 0 || count == 0 || 32 + size_hid * count > buf.len() {
         return;
     }
     ensure_preparsed(device);
+    // Process every report in the batch, in order. Dropping all but
+    // the first loses lift/regrab transitions inside one WM_INPUT.
+    for i in 0..count {
+        let mut report = buf[32 + i * size_hid..32 + (i + 1) * size_hid].to_vec();
+        handle_report(&mut report, size_hid, count);
+    }
+}
+
+fn handle_report(report: &mut [u8], size_hid: usize, count: usize) {
     let st = state();
     if st.probe {
-        let hex: Vec<String> = buf[32..32 + size_hid.min(48)]
+        let hex: Vec<String> = report[..size_hid.min(48)]
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
         println!("hid report {size_hid}B x{count}: {}", hex.join(" "));
     }
-    let mut report = buf[32..32 + size_hid].to_vec();
-    let x_raw = usage_value(0x01, 0x30, &mut report);
-    let y_raw = usage_value(0x01, 0x31, &mut report);
-    // Tip switch: Digitizer page 0x0D, usage 0x42. Absent = treat as down
-    // while X/Y stream, lift arrives as a report with tip 0 on PTP devices.
-    let tip = usage_value(0x0D, 0x42, &mut report).unwrap_or(1) != 0;
+    let x_raw = usage_value(0x01, 0x30, report);
+    let y_raw = usage_value(0x01, 0x31, report);
+    // Tip switch: Digitizer page 0x0D, usage 0x42. Keep the Option:
+    // absent is not the same as down.
+    let tip = usage_value(0x0D, 0x42, report);
+    // Lift first, position or not. PTP lift reports often carry no
+    // X/Y; ignoring them left the old slide alive, so a regrab at
+    // the opposite end applied a full-pad delta and the level
+    // restarted instead of continuing (clutch bug, both directions).
+    if tip == Some(0) {
+        let st = state();
+        if st.probe && st.machine.slide.is_some() {
+            println!("trace lift (slide cleared)");
+        }
+        st.machine.lift();
+        return;
+    }
     if let (Some(xr), Some(yr)) = (x_raw, y_raw) {
         let st = state();
         let contact = Contact {
             x: normalize(xr, st.x_range.0, st.x_range.1),
             y: normalize(yr, st.y_range.0, st.y_range.1),
-            tip,
+            tip: true,
         };
         if st.probe {
             println!(
-                "contact raw=({xr},{yr}) norm=({:.3},{:.3}) tip={tip}",
+                "contact raw=({xr},{yr}) norm=({:.3},{:.3}) tip={tip:?}",
                 contact.x, contact.y
             );
         }
+        let before = st.machine.slide.map(|s| s.edge);
         let levels = (st.brightness, st.volume);
         let cfg = st.cfg;
         let effect = st.machine.contact(contact, levels, &cfg);
+        if st.probe {
+            // Gesture trace: grab / side-switch / slide with the
+            // level each contact produced, so continuity and side
+            // switching are diagnosable from one probe paste.
+            if let Effect::SetLevel(edge, level) = effect {
+                let kind = match before {
+                    None => "grab",
+                    Some(prev) if prev != edge => "switch",
+                    Some(_) => "slide",
+                };
+                println!(
+                    "trace {kind} edge={edge:?} x={:.3} y={:.3} level={:.3}",
+                    contact.x, contact.y, level
+                );
+            }
+        }
         apply(effect);
     }
 }
@@ -2282,7 +2355,7 @@ fn tray(hwnd: HWND, add: bool) {
         data.uID = 1;
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         data.uCallbackMessage = WM_TRAY;
-        // Embedded Keycap Buddy icon (resource 1); fall back to the
+        // Embedded wrench/screwdriver icon (resource 1); fall back to the
         // stock icon when the build had no resource compiler.
         let icon = LoadIconW(GetModuleHandleW(null()), 1);
         data.hIcon = if icon.is_null() {
@@ -2857,4 +2930,42 @@ pub fn uninstall() -> i32 {
         install_dir().display()
     );
     0
+}
+
+#[cfg(test)]
+mod guid_tests {
+    use super::*;
+
+    fn text(g: &[u8; 16]) -> String {
+        format!(
+            "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+            g[3], g[2], g[1], g[0], g[5], g[4], g[7], g[6], g[8], g[9], g[10], g[11], g[12],
+            g[13], g[14], g[15]
+        )
+    }
+
+    #[test]
+    fn core_audio_guids_exact() {
+        // mmdeviceapi.h / endpointvolume.h. A746, not A74D: the
+        // one-byte typo returned E_NOINTERFACE on the Yoga.
+        assert_eq!(
+            text(&CLSID_MMDEVICE_ENUMERATOR),
+            "BCDE0395-E52F-467C-8E3D-C4579291692E"
+        );
+        assert_eq!(
+            text(&IID_IMMDEVICE_ENUMERATOR),
+            "A95664D2-9614-4F35-A746-DE8DB63617E6"
+        );
+        assert_eq!(
+            text(&IID_IAUDIO_ENDPOINT_VOLUME),
+            "5CDF2C82-841E-4546-9722-0CF74078229A"
+        );
+    }
+
+    #[test]
+    fn hr_text_names_not_attempted() {
+        assert_eq!(hr_text(HR_NOT_ATTEMPTED), "not-attempted");
+        assert_eq!(hr_text(0), "0x00000000");
+        assert_eq!(hr_text(0x80004002u32 as i32), "0x80004002");
+    }
 }
