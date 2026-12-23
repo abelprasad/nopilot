@@ -1,0 +1,94 @@
+# NoPilot
+
+Put the Copilot key to work.
+
+NoPilot is a tiny native Windows toolbox written in Rust. Hold the Copilot
+key and your Precision TouchPad edges become sliders: left edge brightness,
+right edge volume. Release the key and the pad is a normal trackpad again.
+The Copilot app never opens.
+
+## Why
+
+The Copilot key is a spare key most people never press. NoPilot turns it
+into a deliberate control surface: nothing fires unless the key is held,
+so there are no accidental triggers while typing or scrolling.
+
+## Install
+
+Download `nopilot.exe` from Releases, or build it:
+
+```powershell
+cargo build --release
+.\target\release\nopilot.exe
+```
+
+It runs in the system tray. Right-click the tray icon to pause, enable
+autostart, or exit. First run creates `%APPDATA%\nopilot\config.txt`.
+
+## Use
+
+1. Hold the Copilot key. A small overlay shows brightness and volume.
+2. Slide a finger along the left edge for brightness, right edge for volume.
+   Control is relative: the level moves by how far your finger travels,
+   so grabbing mid-edge never jumps.
+3. Release. Cursor returns to where it was, clicks work again.
+
+No Copilot key, or it misbehaves on your machine? Set `arm_key = caps`
+in the config and hold Caps Lock instead (it will not toggle caps).
+
+## Probe first
+
+Touchpad hardware varies. Before trusting the sliders, run the probe and
+slide a finger around the edges:
+
+```powershell
+nopilot probe
+```
+
+It prints raw HID reports, parsed contact coordinates, the pad's logical
+X/Y ranges, and every key code it sees, including what your Copilot key
+actually sends. If coordinates stream and the key shows `vk=0x86`, you
+are set. If not, the probe output is exactly what a bug report needs.
+
+## Config
+
+`%APPDATA%\nopilot\config.txt`:
+
+```ini
+arm_key = copilot
+edge_fraction = 0.12
+sensitivity = 1.0
+```
+
+## Design rules
+
+- Least RAM possible: one Rust binary, zero dependencies, raw Win32 FFI.
+  No Electron, no webview, no async runtime, no polling. Idle is a
+  message loop and two hooks. The overlay window exists only while armed
+  in spirit: created once, hidden, painted on demand.
+- Nothing fires while disarmed. Ever. That is the whole safety model.
+- Modules are opt-in and off by default. A module that needs the network
+  never ships in the default binary.
+- Personal tool first. It does what its owner needs, in the open.
+
+## Roadmap
+
+- Top-edge bezel: hold the key, hover the top of the pad, system stats
+  overlay (CPU, RAM, battery, network), sampled only while visible.
+- iPhone sharing: LocalSend-protocol receiver as an optional module,
+  off by default, accept prompt and PIN before any file lands.
+- Whatever else the laptop should have shipped with. See
+  [docs/ROADMAP.md](docs/ROADMAP.md).
+
+## Limits, honestly
+
+- Brightness controls the built-in panel (LCD IOCTL). External monitors
+  need DDC/CI, not implemented.
+- Cursor freeze is repositioning plus swallowed clicks while armed,
+  not a kernel driver. Tested on one machine so far; the probe exists
+  because hardware varies.
+- Unsigned binary: SmartScreen will warn on first run.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
