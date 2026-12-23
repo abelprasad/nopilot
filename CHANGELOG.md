@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.2.1
+
+- Volume chain hardened so the slider does not error in the first
+  place: COM activation uses CLSCTX_ALL, scalar+hardware-step set is
+  verified by readback on eMultimedia and on eConsole when it is a
+  different device, one reacquire-and-retry covers a just-invalidated
+  endpoint, and shell WM_APPCOMMAND is the last resort (no SendInput,
+  so the held Win+Shift Copilot chord cannot interfere). Step
+  fallback confirms the step index actually moves.
+- Overlay never shows a level that did not happen: on failure the
+  bar snaps back to the real readback, the value reads "Failed", and
+  the failure is logged to `%APPDATA%\nopilot\last-volume-error.txt`
+  with both roles' endpoints and HRESULTs. Next slide retries.
+- `nopilot selftest`: exercises the real volume set path on both
+  roles plus the full slider chain (change, readback, restore),
+  names every endpoint, prints every HRESULT, copies the report to
+  the clipboard and saves it to `%APPDATA%\nopilot\selftest.txt`.
+  Also in the tray menu as "Copy self-test report".
+- Overlay redrawn as a normal flyout: 280x84, Segoe UI, rounded
+  bars, active row emphasized, DWM rounded corners on Windows 11,
+  brief hold then fade on release. Still raw GDI, no kept bitmaps,
+  timer exists only while fading.
+- Clutch continuity locked by test: drag to bottom, lift, regrab at
+  top, drag continues from the current level with no restart/jump.
+
 ## 0.2.0
 
 - Detached tray launch: GUI subsystem, double-click opens no console

@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.png" width="160" alt="NoPilot logo: a smiling keycap between amber and blue edge sliders"></p>
+
 # NoPilot
 
 Put the Copilot key to work.
@@ -64,9 +66,15 @@ actually sends. If coordinates stream and the key shows `vk=0x86`, you
 are set. The probe starts with diagnostics: volume endpoints and
 HRESULTs, a volume change-and-restore test, LCD access and supported
 brightness levels, and WMI state. If a slider moves the overlay but
-not the system, that output is exactly what a bug report needs. A red
-`!` next to a level in the overlay means the last set on that edge
-failed.
+not the system, that output is exactly what a bug report needs.
+
+For volume specifically, `nopilot selftest` (or tray menu "Copy
+self-test report") exercises the real set path on both default
+roles, verifies by readback, restores your level, and copies a
+pasteable report to the clipboard. The overlay never shows a level
+that did not happen: a failed set snaps the bar back to the real
+level, reads "Failed", and logs details to
+`%APPDATA%\nopilot\last-volume-error.txt`.
 
 ## Config
 
@@ -111,3 +119,5 @@ sensitivity = 1.0
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+NoPilot is not affiliated with Microsoft. Copilot is a Microsoft trademark; this is a personal utility that repurposes the key.
