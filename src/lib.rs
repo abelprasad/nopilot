@@ -23,6 +23,10 @@ pub struct Contact {
     pub x: f32,
     pub y: f32,
     pub tip: bool,
+    /// Report time, ms. 0 = unknown (tests). A position teleport
+    /// after a real time gap is a regrab; the same jump between
+    /// back-to-back reports is a fast continuous slide.
+    pub at_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -104,6 +108,10 @@ pub struct Slide {
     /// (empty slots, a second finger, a regrab) never move it.
     pub contact_id: u32,
     last_y: f32,
+    last_at_ms: u64,
+    smooth_y: f32,
+    pending_travel: f32,
+    pub reanchors: u32,
     level: f32,
     /// Level change applied by the most recent contact (probe trace).
     pub last_delta: f32,
@@ -117,6 +125,14 @@ pub const FULL_PAD_TRAVEL: f32 = 0.60;
 /// end; capping it kills the restart jump instead of applying a
 /// near-full-pad delta in one step.
 pub const MAX_CONTACT_TRAVEL: f32 = 0.30;
+/// A same-ID jump larger than this in one report is a lift+regrab
+/// whose lift was missed or whose ID was reused. Re-anchor with
+/// zero delta instead of applying a capped restart jump. Real
+/// reports arrive many times per pad crossing, so continuous
+/// finger travel per report stays well below this.
+pub const REANCHOR_TRAVEL: f32 = 0.12;
+/// Ignore sub-report jitter until it accumulates into real travel.
+pub const JITTER_TRAVEL: f32 = 0.0015;
 
 impl Slide {
     pub fn new(edge: Edge, contact: Contact, current_level: f32) -> Self {
@@ -124,6 +140,10 @@ impl Slide {
             edge,
             contact_id: contact.id,
             last_y: contact.y,
+            last_at_ms: contact.at_ms,
+            smooth_y: contact.y,
+            pending_travel: 0.0,
+            reanchors: 0,
             level: current_level.clamp(0.0, 1.0),
             last_delta: 0.0,
         }
@@ -137,13 +157,42 @@ impl Slide {
     /// Advance to the finger's current y. Relative delta only:
     /// the absolute y never maps to a level. Up (smaller y) raises
     /// the level by the travel since the previous contact.
-    pub fn update(&mut self, y: f32, cfg: &Config) -> f32 {
-        let travel = (self.last_y - y).clamp(-MAX_CONTACT_TRAVEL, MAX_CONTACT_TRAVEL);
+    pub fn update(&mut self, contact: Contact, cfg: &Config) -> f32 {
+        let y = contact.y;
+        let raw_travel = self.last_y - y;
+        let gap_ms = contact.at_ms.saturating_sub(self.last_at_ms);
+        self.last_y = y;
+        self.last_at_ms = contact.at_ms;
+        // Missed lift / reused ID / stale first slot: position
+        // teleported. Continuity means zero level change here;
+        // travel after the regrab counts from the new anchor.
+        if raw_travel.abs() > REANCHOR_TRAVEL && gap_ms >= 50 {
+            self.smooth_y = y;
+            self.pending_travel = 0.0;
+            self.reanchors += 1;
+            self.last_delta = 0.0;
+            return self.level;
+        }
+        // Light smoothing kills report jitter without lagging a
+        // deliberate slide: large steps pass through mostly raw,
+        // tiny steps are averaged, and residual travel accumulates
+        // so slow continuous movement is never swallowed.
+        let alpha = if raw_travel.abs() > 0.01 { 1.0 } else { 0.55 };
+        let previous_smooth = self.smooth_y;
+        self.smooth_y += (y - self.smooth_y) * alpha;
+        self.pending_travel += previous_smooth - self.smooth_y;
+        if self.pending_travel.abs() < JITTER_TRAVEL {
+            self.last_delta = 0.0;
+            return self.level;
+        }
+        let travel = self
+            .pending_travel
+            .clamp(-MAX_CONTACT_TRAVEL, MAX_CONTACT_TRAVEL);
+        self.pending_travel = 0.0;
         let delta = travel * FULL_PAD_TRAVEL * cfg.sensitivity;
         let before = self.level;
         self.level = (self.level + delta).clamp(0.0, 1.0);
         self.last_delta = self.level - before;
-        self.last_y = y;
         self.level
     }
 }
@@ -258,7 +307,7 @@ impl Machine {
                         return Effect::SetLevel(other, level);
                     }
                 }
-                let level = slide.update(c.y, cfg);
+                let level = slide.update(c, cfg);
                 self.slide = Some(slide);
                 Effect::SetLevel(slide.edge, level)
             }
@@ -368,6 +417,7 @@ mod tests {
             x: 0.95,
             y: 0.5,
             tip: true,
+            at_ms: 0,
         };
         assert_eq!(m.contact(c, (0.5, 0.5), &cfg()), Effect::None);
     }
@@ -382,6 +432,7 @@ mod tests {
             x: 0.95,
             y: 0.8,
             tip: true,
+            at_ms: 0,
         };
         assert_eq!(
             m.contact(grab, (0.5, 0.4), &cfg()),
@@ -393,6 +444,7 @@ mod tests {
             x: 0.9,
             y: 0.5,
             tip: true,
+            at_ms: 0,
         };
         match m.contact(up, (0.5, 0.4), &cfg()) {
             Effect::SetLevel(Edge::Volume, v) => assert!((v - 0.7).abs() < 1e-6),
@@ -404,6 +456,7 @@ mod tests {
             x: 0.9,
             y: 0.0,
             tip: true,
+            at_ms: 0,
         };
         assert_eq!(
             m.contact(top, (0.5, 0.4), &cfg()),
@@ -415,6 +468,7 @@ mod tests {
             x: 0.9,
             y: 0.0,
             tip: false,
+            at_ms: 0,
         };
         assert_eq!(m.contact(lift, (0.5, 1.0), &cfg()), Effect::None);
         assert!(m.slide.is_none());
@@ -429,6 +483,7 @@ mod tests {
             x: 0.95,
             y,
             tip: true,
+            at_ms: 0,
         };
         // Grab at y=0.5, volume 0.6. No jump.
         assert_eq!(
@@ -456,6 +511,7 @@ mod tests {
                 x: 0.95,
                 y: 0.6,
                 tip: false,
+                at_ms: 0,
             },
             (0.5, 0.5),
             &cfg(),
@@ -480,6 +536,7 @@ mod tests {
                 x: 0.95,
                 y: 0.4,
                 tip: false,
+                at_ms: 0,
             },
             (0.5, 0.1),
             &cfg(),
@@ -508,6 +565,7 @@ mod tests {
             x: 0.95,
             y,
             tip,
+            at_ms: 0,
         };
         // Grab mid-pad at volume 0.3, drag to bottom: clamps to 0.
         m.contact(at(0.5, true), (0.5, 0.3), &cfg());
@@ -563,6 +621,7 @@ mod tests {
             x,
             y,
             tip: true,
+            at_ms: 0,
         };
         // Brightness 0.5, volume 0.3. Grab left at y=0.5, slide up
         // 0.2: brightness 0.7.
@@ -614,6 +673,7 @@ mod tests {
             x: 0.95,
             y,
             tip: true,
+            at_ms: 0,
         };
         // Volume 0.3, drag to bottom clamp 0, lift (no position),
         // regrab at top: still 0, drag up leaves 0 by travel only.
@@ -666,6 +726,7 @@ mod tests {
             x: 0.95,
             y,
             tip: true,
+            at_ms: 0,
         };
         assert_eq!(
             m.contact(at(1.0), (0.5, 0.2), &cfg),
@@ -714,7 +775,7 @@ mod tests {
     }
 
     #[test]
-    fn missed_lift_regrab_delta_is_capped() {
+    fn missed_lift_regrab_reanchors_without_restart() {
         // Lift report lost, finger regabs at the opposite end while
         // the old slide is still alive: one contact must not apply
         // a near-full-pad jump.
@@ -726,15 +787,23 @@ mod tests {
             x: 0.95,
             y,
             tip: true,
+            at_ms: 0,
         };
-        m.contact(at(0.9), (0.5, 0.5), &cfg);
-        match m.contact(at(0.1), (0.5, 0.5), &cfg) {
-            Effect::SetLevel(Edge::Volume, v) => {
-                assert!(
-                    (v - (0.5 + MAX_CONTACT_TRAVEL * FULL_PAD_TRAVEL)).abs() < 1e-6,
-                    "delta capped, got {v}"
-                )
-            }
+        let mut grab = at(0.9);
+        grab.at_ms = 1000;
+        m.contact(grab, (0.5, 0.5), &cfg);
+        let mut regrab = at(0.1);
+        regrab.at_ms = 1200;
+        assert_eq!(
+            m.contact(regrab, (0.5, 0.5), &cfg),
+            Effect::SetLevel(Edge::Volume, 0.5),
+            "teleport regrab re-anchors with zero delta"
+        );
+        // Travel after regrab continues from current level.
+        let mut next = at(0.0);
+        next.at_ms = 1210;
+        match m.contact(next, (0.5, 0.5), &cfg) {
+            Effect::SetLevel(Edge::Volume, v) => assert!((v - 0.56).abs() < 1e-6),
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -755,12 +824,14 @@ mod tests {
             x: 0.95,
             y,
             tip,
+            at_ms: 0,
         };
         let empty = |id: u32| Contact {
             id,
             x: 0.0,
             y: 0.0,
             tip: false,
+            at_ms: 0,
         };
         let mut level = 0.71;
         let feed = |m: &mut Machine, contact: Contact, level: &mut f32| {
@@ -827,6 +898,46 @@ mod tests {
     }
 
     #[test]
+    fn repeated_clutch_and_jitter_stay_continuous() {
+        let cfg = Config::default();
+        let mut m = Machine::default();
+        m.arm();
+        let at = |id: u32, y: f32| Contact {
+            id,
+            x: 0.95,
+            y,
+            tip: true,
+            at_ms: 0,
+        };
+        let mut level = 0.5;
+        // Ten clutch cycles: slide up 0.1, lift, regrab bottom.
+        // Every regrab is zero-delta; level only moves by travel.
+        for i in 0..10 {
+            let id = i % 3; // IDs get reused on real hardware
+            assert_eq!(
+                m.contact(at(id, 1.0), (0.5, level), &cfg),
+                Effect::SetLevel(Edge::Volume, level)
+            );
+            match m.contact(at(id, 0.9), (0.5, level), &cfg) {
+                Effect::SetLevel(Edge::Volume, v) => level = v,
+                other => panic!("unexpected {other:?}"),
+            }
+            m.lift();
+        }
+        assert!(
+            (level - 1.0).abs() < 1e-6,
+            "10x +6 points clamps at 1, got {level}"
+        );
+        // Jitter around one y must not drift the level.
+        m.lift();
+        m.contact(at(0, 0.5), (0.5, 0.5), &cfg);
+        for y in [0.501, 0.499, 0.5005, 0.4995, 0.5] {
+            m.contact(at(0, y), (0.5, 0.5), &cfg);
+        }
+        assert!((m.slide.unwrap().level() - 0.5).abs() < 0.002);
+    }
+
+    #[test]
     fn disarm_clears_slide() {
         let mut m = Machine::default();
         m.arm();
@@ -836,6 +947,7 @@ mod tests {
                 x: 0.05,
                 y: 0.5,
                 tip: true,
+                at_ms: 0,
             },
             (0.5, 0.5),
             &cfg(),
