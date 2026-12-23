@@ -688,7 +688,13 @@ unsafe fn endpoint_volume(role: u32, diag: &mut VolDiag) -> *mut c_void {
     ) -> i32;
     let f: Activate = std::mem::transmute(com_call(device, 3));
     let mut vol: *mut c_void = null_mut();
-    diag.hr_activate = f(device, &IID_IAUDIO_ENDPOINT_VOLUME, CLSCTX_ALL, null_mut(), &mut vol);
+    diag.hr_activate = f(
+        device,
+        &IID_IAUDIO_ENDPOINT_VOLUME,
+        CLSCTX_ALL,
+        null_mut(),
+        &mut vol,
+    );
     release(device);
     if diag.hr_activate < 0 {
         return null_mut();
@@ -988,7 +994,13 @@ fn probe_audio_endpoints() {
             ) -> i32;
             let f: Activate = std::mem::transmute(com_call(device, 3));
             let mut vol: *mut c_void = null_mut();
-            let hr = f(device, &IID_IAUDIO_ENDPOINT_VOLUME, CLSCTX_ALL, null_mut(), &mut vol);
+            let hr = f(
+                device,
+                &IID_IAUDIO_ENDPOINT_VOLUME,
+                CLSCTX_ALL,
+                null_mut(),
+                &mut vol,
+            );
             let mut level_text = format!("activate hr=0x{:08X}", hr as u32);
             if hr >= 0 {
                 type Get = unsafe extern "system" fn(*mut c_void, *mut f32) -> i32;
@@ -2130,15 +2142,15 @@ fn handle_report(report: &mut [u8], size_hid: usize, count: usize) {
             // level each contact produced, so continuity and side
             // switching are diagnosable from one probe paste.
             if let Effect::SetLevel(edge, level) = effect {
-                    let kind = match before {
-                        None => "grab",
-                        Some(prev) if prev != edge => "switch",
-                        Some(_) => "slide",
-                    };
-                    println!(
-                        "trace {kind} edge={edge:?} x={:.3} y={:.3} level={:.3}",
-                        contact.x, contact.y, level
-                    );
+                let kind = match before {
+                    None => "grab",
+                    Some(prev) if prev != edge => "switch",
+                    Some(_) => "slide",
+                };
+                println!(
+                    "trace {kind} edge={edge:?} x={:.3} y={:.3} level={:.3}",
+                    contact.x, contact.y, level
+                );
             }
         }
         apply(effect);
