@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.5
+
+- Continuity fixed at the HID layer: a Precision TouchPad report
+  carries every finger slot at once, and the old parser read only
+  the first X/Y/tip, binding the slide to a stale slot across a
+  lift+regrab (bottom felt like 0, top like 100 on real hardware
+  while unit tests stayed green). Now every slot is parsed with
+  its HID contact ID, the slide is bound to one ID, empty-slot
+  tip=0 reports never clear it, and any new contact ID re-anchors
+  relative at the current level: regrab anywhere continues, only
+  travel counts, both directions, even if the lift report is lost
+  or arrives in the same report as the regrab.
+- One-click gesture trace: tray "Copy gesture trace" copies every
+  armed contact (slot, contact ID, tip, confidence, position,
+  grab/regrab/switch/slide/lift, delta, level) to the clipboard;
+  also saved to %APPDATA%\nopilot\gesture-trace.txt on disarm and
+  included in the self-test report.
+
 ## 0.2.4
 
 - Apple-polished overlay (Opus spec + separate review): neutral
