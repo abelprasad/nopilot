@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.15
+
+- Slider stutter fix, frame path: redraws coalesce to 60fps
+  (contacts faster than 16ms merge into the next frame, counted
+  in the gesture trace), slab fill interpolates toward the real
+  level each frame so tiny deltas read smooth, fonts and the DIB
+  are cached instead of allocated per paint, stats sampling left
+  the paint path (WLAN query stalls), slide trace and ClipCursor
+  re-assert throttled. API path: volume endpoint COM object and
+  LCD handle/supported levels are cached, so a percent step is
+  one set call instead of full COM setup / three device opens.
+  Gesture trace now ends with frames painted/coalesced and
+  paint avg/max microseconds.
+
 ## 0.2.14
 
 - Overlay redesigned, colorful and compact (280x168): vertical
