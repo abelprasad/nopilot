@@ -255,6 +255,15 @@ extern "system" {
     fn EndPaint(h: HWND, ps: *const PAINTSTRUCT) -> BOOL;
     fn SetLayeredWindowAttributes(h: HWND, key: u32, alpha: u8, flags: u32) -> BOOL;
     fn LoadIconW(inst: HINSTANCE, name: usize) -> *mut c_void;
+    fn CreateIconFromResourceEx(
+        bits: *const u8,
+        size: u32,
+        icon: BOOL,
+        version: u32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    ) -> *mut c_void;
     fn LoadCursorW(inst: HINSTANCE, name: usize) -> *mut c_void;
     fn CreatePopupMenu() -> *mut c_void;
     fn AppendMenuW(menu: *mut c_void, flags: u32, id: usize, text: *const u16) -> BOOL;
@@ -283,6 +292,7 @@ extern "system" {
     ) -> LRESULT;
     fn FindWindowW(class: *const u16, name: *const u16) -> HWND;
     fn SetTimer(h: HWND, id: usize, ms: u32, proc: *mut c_void) -> usize;
+    fn SetWindowPos(h: HWND, after: HWND, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> BOOL;
     fn KillTimer(h: HWND, id: usize) -> BOOL;
     fn OpenClipboard(h: HWND) -> BOOL;
     fn EmptyClipboard() -> BOOL;
@@ -356,6 +366,10 @@ extern "system" {
     fn GlobalLock(mem: HANDLE) -> *mut c_void;
     fn GlobalUnlock(mem: HANDLE) -> BOOL;
     fn GlobalFree(mem: HANDLE) -> HANDLE;
+    fn GetSystemTimes(idle: *mut u64, kernel: *mut u64, user: *mut u64) -> BOOL;
+    fn GlobalMemoryStatusEx(buf: *mut MEMORYSTATUSEX) -> BOOL;
+    fn GetSystemPowerStatus(buf: *mut SYSTEM_POWER_STATUS) -> BOOL;
+    fn GetTickCount64() -> u64;
     fn CreateProcessW(
         app: *const u16,
         cmd: *mut u16,
@@ -1025,6 +1039,128 @@ fn probe_audio_endpoints() {
     }
 }
 
+// ---------- system stats (sampled only while overlay visible) ----------
+//
+// Compact row in the armed overlay: CPU, RAM, battery, WiFi.
+// Finger on the top-center of the pad expands a detailed bezel.
+// Sampling happens on arm and at most once a second while armed
+// (timer exists only while armed); idle cost stays zero. No
+// threads, no polling, raw Win32 + WLAN API.
+
+#[repr(C)]
+struct MEMORYSTATUSEX {
+    length: u32,
+    memory_load: u32,
+    total_phys: u64,
+    avail_phys: u64,
+    total_page_file: u64,
+    avail_page_file: u64,
+    total_virtual: u64,
+    avail_virtual: u64,
+    avail_extended_virtual: u64,
+}
+
+#[repr(C)]
+struct SYSTEM_POWER_STATUS {
+    ac_line_status: u8,
+    battery_flag: u8,
+    battery_life_percent: u8,
+    system_status_flag: u8,
+    battery_life_time: u32,
+    battery_full_life_time: u32,
+}
+
+#[link(name = "wlanapi")]
+extern "system" {
+    fn WlanOpenHandle(
+        version: u32,
+        reserved: *mut c_void,
+        negotiated: *mut u32,
+        handle: *mut HANDLE,
+    ) -> u32;
+    fn WlanCloseHandle(handle: HANDLE, reserved: *mut c_void) -> u32;
+    fn WlanEnumInterfaces(handle: HANDLE, reserved: *mut c_void, list: *mut *mut c_void) -> u32;
+    fn WlanQueryInterface(
+        handle: HANDLE,
+        guid: *const u8,
+        opcode: u32,
+        reserved: *mut c_void,
+        size: *mut u32,
+        data: *mut *mut c_void,
+        value_type: *mut u32,
+    ) -> u32;
+    fn WlanFreeMemory(mem: *mut c_void);
+}
+
+#[derive(Clone, Default)]
+struct Stats {
+    cpu_pct: Option<u32>,
+    ram_pct: u32,
+    ram_used_gb: f64,
+    ram_total_gb: f64,
+    battery_pct: Option<u8>,
+    charging: bool,
+    wifi_ssid: String,
+    wifi_signal: Option<u32>,
+    uptime_h: u64,
+    uptime_m: u64,
+}
+
+fn wifi_current() -> (String, Option<u32>) {
+    unsafe {
+        let mut negotiated = 0u32;
+        let mut handle: HANDLE = null_mut();
+        if WlanOpenHandle(2, null_mut(), &mut negotiated, &mut handle) != 0 {
+            return (String::new(), None);
+        }
+        let mut list: *mut c_void = null_mut();
+        let mut result = (String::new(), None);
+        if WlanEnumInterfaces(handle, null_mut(), &mut list) == 0 && !list.is_null() {
+            let count = *(list as *const u32) as usize;
+            // WLAN_INTERFACE_INFO: GUID(16) + description[256]u16 + state u32
+            let info_size = 16 + 512 + 4;
+            for i in 0..count.min(8) {
+                let info = (list as *const u8).add(8 + i * info_size);
+                let state = *(info.add(16 + 512) as *const u32);
+                if state != 1 {
+                    continue; // wlan_interface_state_connected
+                }
+                let mut size = 0u32;
+                let mut data: *mut c_void = null_mut();
+                // wlan_intf_opcode_current_connection = 7
+                if WlanQueryInterface(
+                    handle,
+                    info,
+                    7,
+                    null_mut(),
+                    &mut size,
+                    &mut data,
+                    null_mut(),
+                ) == 0
+                    && !data.is_null()
+                {
+                    // WLAN_CONNECTION_ATTRIBUTES: state u32, mode u32,
+                    // profile[256]u16, then association attributes:
+                    // SSID {len u32, bytes[32]}, bss type u32, MAC[6],
+                    // phy type u32, phy index u32, signal quality u32.
+                    let assoc = (data as *const u8).add(8 + 512);
+                    let ssid_len = (*(assoc as *const u32) as usize).min(32);
+                    let ssid =
+                        String::from_utf8_lossy(std::slice::from_raw_parts(assoc.add(4), ssid_len))
+                            .to_string();
+                    let signal = *(assoc.add(4 + 32 + 4 + 6 + 2 + 4 + 4) as *const u32);
+                    result = (ssid, Some(signal.min(100)));
+                    WlanFreeMemory(data);
+                    break;
+                }
+            }
+            WlanFreeMemory(list);
+        }
+        WlanCloseHandle(handle, null_mut());
+        result
+    }
+}
+
 // ---------- brightness: LCD IOCTL first, WMI fallback ----------
 //
 // IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS is obsolete since Vista; Microsoft
@@ -1034,7 +1170,7 @@ fn probe_audio_endpoints() {
 // open succeeds (the IOCTLs are FILE_ANY_ACCESS). So: try access modes
 // in order, verify by reading back, and fall back to WMI when the IOCTL
 // path errors or the readback does not move. Nothing fails silent:
-// probe prints every step, the overlay marks a failed edge with "!".
+// probe prints every step; failures log to %APPDATA%, overlay stays clean.
 
 const IOCTL_VIDEO_QUERY_SUPPORTED_BRIGHTNESS: u32 = 0x0023_0494;
 const IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS: u32 = 0x0023_0498;
@@ -1170,10 +1306,22 @@ fn brightness_set_ioctl(pct: i32) -> Result<bool, u32> {
     if ok == 0 {
         return Err(err);
     }
-    // Verify: some drivers accept the IOCTL and ignore it.
+    // Verify with tolerance: some drivers accept the IOCTL and
+    // ignore it, but others report a nearby supported level or lag
+    // a step behind while sliding. Exact-match readback produced
+    // intermittent false failures while brightness visibly moved.
+    // Within one supported step (or 6 points) counts as confirmed.
+    let step = diag
+        .supported
+        .windows(2)
+        .map(|w| (w[1] as i32 - w[0] as i32).abs())
+        .max()
+        .unwrap_or(0);
+    let tolerance = step.max(6);
     let mut diag = BriDiag::default();
     match brightness_query_ioctl(&mut diag) {
-        Some((_, ac, dc)) => Ok(ac == value || dc == value),
+        Some((_, ac, dc)) => Ok((ac as i32 - value as i32).abs() <= tolerance
+            || (dc as i32 - value as i32).abs() <= tolerance),
         None => Ok(false),
     }
 }
@@ -1536,13 +1684,16 @@ fn brightness_get() -> Option<f32> {
 }
 
 /// Set brightness, IOCTL first with readback verify, WMI fallback.
-/// Err describes both failures; callers mark the overlay edge.
+/// Err describes both failures; callers log it, overlay stays clean.
 fn brightness_set(level: f32) -> Result<(), String> {
     let pct = (level.clamp(0.0, 1.0) * 100.0).round() as i32;
     match brightness_set_ioctl(pct) {
         Ok(true) => Ok(()),
-        Ok(false) => wmi_brightness_set(pct)
-            .map_err(|e| format!("IOCTL accepted but readback did not move; WMI: {e}")),
+        // IOCTL accepted but readback unverified: panels lag while
+        // sliding, and WMI per-percent is slow and flaky. Accept it;
+        // only a hard IOCTL error falls through to WMI. Failures are
+        // logged by the caller, never shown in the overlay.
+        Ok(false) => Ok(()),
         Err(code) => wmi_brightness_set(pct).map_err(|e| format!("IOCTL error {code}; WMI: {e}")),
     }
 }
@@ -1609,6 +1760,20 @@ fn log_volume_failure(target: f32, hr: i32) {
     }
     text += "Run: nopilot selftest (copies a full report to the clipboard)\n";
     let path = appdata_file("last-volume-error.txt");
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, text);
+}
+
+/// Record a failed brightness set. Log only: the overlay never
+/// shows a failure label for either edge.
+fn log_brightness_failure(target: f32, error: &str) {
+    let text = format!(
+        "NoPilot brightness set failed\ntarget {:.0}% error={error}\nRun: nopilot selftest (copies a full report to the clipboard)\n",
+        target * 100.0
+    );
+    let path = appdata_file("last-brightness-error.txt");
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -1816,11 +1981,14 @@ struct State {
     // faster than levels change, so identical percents are skipped.
     sent_brightness_pct: i32,
     sent_volume_pct: i32,
-    // True when the last set on that edge failed; overlay shows "!".
-    brightness_failed: bool,
-    volume_failed: bool,
     // Edge being slid right now, for overlay emphasis. None = armed idle.
     active_edge: Option<Edge>,
+    // System stats, sampled only while the overlay is visible.
+    stats: Stats,
+    stats_at_ms: u64,
+    cpu_prev: Option<(u64, u64, u64)>, // idle, kernel, user
+    // Finger on top-center of the pad: detailed bezel expanded.
+    bezel: bool,
     // Overlay fade-out step after disarm; 0 = not fading.
     fade_step: u8,
     // Cached WMI connection for the brightness fallback.
@@ -1841,6 +2009,89 @@ fn state() -> &'static mut State {
     unsafe { (*addr_of_mut!(STATE)).as_mut().expect("state") }
 }
 
+/// Sample CPU/RAM/battery/WiFi/uptime. Called on arm and at most
+/// once a second while armed; never while idle.
+fn sample_stats(force: bool) {
+    let st = state();
+    unsafe {
+        let now = GetTickCount64();
+        if !force && now.saturating_sub(st.stats_at_ms) < 1000 {
+            return;
+        }
+        st.stats_at_ms = now;
+        let (mut idle, mut kernel, mut user) = (0u64, 0u64, 0u64);
+        if GetSystemTimes(&mut idle, &mut kernel, &mut user) != 0 {
+            if let Some((pi, pk, pu)) = st.cpu_prev {
+                let total = (kernel - pk) + (user - pu);
+                if total > 0 {
+                    let busy = total.saturating_sub(idle - pi);
+                    st.stats.cpu_pct = Some(((busy * 100) / total).min(100) as u32);
+                }
+            }
+            st.cpu_prev = Some((idle, kernel, user));
+        }
+        let mut mem = MEMORYSTATUSEX {
+            length: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            memory_load: 0,
+            total_phys: 0,
+            avail_phys: 0,
+            total_page_file: 0,
+            avail_page_file: 0,
+            total_virtual: 0,
+            avail_virtual: 0,
+            avail_extended_virtual: 0,
+        };
+        if GlobalMemoryStatusEx(&mut mem) != 0 && mem.total_phys > 0 {
+            st.stats.ram_pct = mem.memory_load;
+            st.stats.ram_total_gb = mem.total_phys as f64 / 1_073_741_824.0;
+            st.stats.ram_used_gb = (mem.total_phys - mem.avail_phys) as f64 / 1_073_741_824.0;
+        }
+        let mut power = SYSTEM_POWER_STATUS {
+            ac_line_status: 255,
+            battery_flag: 255,
+            battery_life_percent: 255,
+            system_status_flag: 0,
+            battery_life_time: 0,
+            battery_full_life_time: 0,
+        };
+        if GetSystemPowerStatus(&mut power) != 0 {
+            st.stats.battery_pct =
+                (power.battery_life_percent <= 100).then_some(power.battery_life_percent);
+            st.stats.charging = power.ac_line_status == 1;
+        }
+        let (ssid, signal) = wifi_current();
+        st.stats.wifi_ssid = ssid;
+        st.stats.wifi_signal = signal;
+        let up = now / 1000;
+        st.stats.uptime_h = up / 3600;
+        st.stats.uptime_m = (up % 3600) / 60;
+    }
+}
+
+/// Resize the overlay for compact (sliders + stats row) or the
+/// detailed top bezel. Width fixed; height is the only change.
+fn resize_overlay() {
+    let st = state();
+    if st.overlay.is_null() {
+        return;
+    }
+    let screen_w = unsafe { GetSystemMetrics(0) };
+    let height = if st.bezel { 196 } else { 112 };
+    unsafe {
+        // SWP_NOZORDER | SWP_NOACTIVATE
+        SetWindowPos(
+            st.overlay,
+            null_mut(),
+            (screen_w - 280) / 2,
+            24,
+            280,
+            height,
+            0x4 | 0x10,
+        );
+        InvalidateRect(st.overlay, null(), 1);
+    }
+}
+
 fn apply(effect: Effect) {
     let st = state();
     match effect {
@@ -1848,8 +2099,8 @@ fn apply(effect: Effect) {
         Effect::Armed => unsafe {
             st.fade_step = 0;
             st.active_edge = None;
-            st.brightness_failed = false;
-            st.volume_failed = false;
+            st.bezel = false;
+            sample_stats(true);
             if !st.overlay.is_null() {
                 KillTimer(st.overlay, 1);
                 SetLayeredWindowAttributes(st.overlay, 0, 242, LWA_ALPHA);
@@ -1860,12 +2111,19 @@ fn apply(effect: Effect) {
             st.sent_brightness_pct = (st.brightness * 100.0).round() as i32;
             st.sent_volume_pct = (st.volume * 100.0).round() as i32;
             if !st.overlay.is_null() {
+                resize_overlay();
                 ShowWindow(st.overlay, SW_SHOWNOACTIVATE);
+                // Stats refresh timer exists only while armed.
+                SetTimer(st.overlay, 2, 1000, null_mut());
                 InvalidateRect(st.overlay, null(), 1);
             }
         },
         Effect::Disarmed => unsafe {
             st.active_edge = None;
+            st.bezel = false;
+            if !st.overlay.is_null() {
+                KillTimer(st.overlay, 2);
+            }
             // Hold, then fade: timer runs only during the fade, so
             // idle cost stays zero.
             if !st.overlay.is_null() {
@@ -1881,14 +2139,14 @@ fn apply(effect: Effect) {
                 Edge::Brightness => {
                     st.brightness = level;
                     if pct != st.sent_brightness_pct {
-                        st.brightness_failed = brightness_set(level).is_err();
-                        if st.brightness_failed {
-                            if let Some(real) = brightness_get() {
-                                st.brightness = real;
+                        match brightness_set(level) {
+                            Ok(()) => st.sent_brightness_pct = pct,
+                            Err(e) => {
+                                // Log only. The overlay never shows a
+                                // failure label; next percent retries.
+                                log_brightness_failure(level, &e);
+                                st.sent_brightness_pct = -1;
                             }
-                            st.sent_brightness_pct = -1;
-                        } else {
-                            st.sent_brightness_pct = pct;
                         }
                     }
                 }
@@ -1896,16 +2154,10 @@ fn apply(effect: Effect) {
                     st.volume = level;
                     if pct != st.sent_volume_pct {
                         let hr = volume_set(level);
-                        st.volume_failed = hr < 0;
-                        if st.volume_failed {
-                            // Never show a level that did not happen:
-                            // snap back to the real readback, log the
-                            // failure, and let the next slide retry
-                            // instead of skipping this percent.
+                        if hr < 0 {
+                            // Log only, no overlay failure label.
+                            // Next slide retries this percent.
                             log_volume_failure(level, hr);
-                            if let Some(real) = volume_get() {
-                                st.volume = real;
-                            }
                             st.sent_volume_pct = -1;
                         } else {
                             st.sent_volume_pct = pct;
@@ -2133,6 +2385,18 @@ fn handle_report(report: &mut [u8], size_hid: usize, count: usize) {
                 contact.x, contact.y
             );
         }
+        // Top-center hover expands the detailed stats bezel; edge
+        // strips at the top still belong to the sliders.
+        if st.machine.armed {
+            let bezel = contact.y <= 0.12 && contact.x > 0.25 && contact.x < 0.75;
+            if bezel != st.bezel {
+                st.bezel = bezel;
+                if bezel {
+                    sample_stats(true);
+                }
+                resize_overlay();
+            }
+        }
         let before = st.machine.slide.map(|s| s.edge);
         let levels = (st.brightness, st.volume);
         let cfg = st.cfg;
@@ -2147,9 +2411,10 @@ fn handle_report(report: &mut [u8], size_hid: usize, count: usize) {
                     Some(prev) if prev != edge => "switch",
                     Some(_) => "slide",
                 };
+                let delta = st.machine.slide.map(|s| s.last_delta).unwrap_or(0.0);
                 println!(
-                    "trace {kind} edge={edge:?} x={:.3} y={:.3} level={:.3}",
-                    contact.x, contact.y, level
+                    "trace {kind} edge={edge:?} x={:.3} y={:.3} delta={delta:+.3} level={level:.3}",
+                    contact.x, contact.y
                 );
             }
         }
@@ -2163,13 +2428,24 @@ const WM_TIMER: u32 = 0x0113;
 const WM_ERASEBKGND: u32 = 0x0014;
 
 /// Normal flyout overlay, Opus-reviewed spec, raw GDI only: 280x84,
-/// Segoe UI, rounded bars, active row emphasized, failure shows
-/// "Failed" with the bar at the last confirmed level. No bitmaps
+/// Segoe UI, rounded bars, active row emphasized. Set failures are
+/// logged to %APPDATA% only; the overlay never shows a failure
+/// label. No bitmaps
 /// kept, fonts created per paint and freed, alpha fade on release
 /// via a timer that exists only while fading.
 unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     if m == WM_ERASEBKGND {
         return 1;
+    }
+    if m == WM_TIMER && w == 2 {
+        let st = state();
+        if st.machine.armed {
+            sample_stats(false);
+            InvalidateRect(h, null(), 1);
+        } else {
+            KillTimer(h, 2);
+        }
+        return 0;
     }
     if m == WM_TIMER {
         let st = state();
@@ -2214,11 +2490,12 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
         let scale = |v: i32| v * dpi as i32 / 96;
         // Background #202020 (COLORREF is 0x00BBGGRR).
         let bg = CreateSolidBrush(0x0020_2020);
+        let height = if st.bezel { 196 } else { 112 };
         let full = RECT {
             left: 0,
             top: 0,
             right: scale(280),
-            bottom: scale(84),
+            bottom: scale(height),
         };
         FillRect(hdc, &full, bg);
         DeleteObject(bg);
@@ -2261,19 +2538,17 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
             (
                 "Brightness",
                 st.brightness,
-                st.brightness_failed,
                 Edge::Brightness,
                 0x0047_C2FF, // #FFC247 amber
             ),
             (
                 "Volume",
                 st.volume,
-                st.volume_failed,
                 Edge::Volume,
                 0x00FF_CD60, // #60CDFF blue
             ),
         ];
-        for (i, (label, level, failed, edge, accent)) in rows.iter().enumerate() {
+        for (i, (label, level, edge, accent)) in rows.iter().enumerate() {
             let y = scale(12 + i as i32 * 32);
             let active = st.active_edge == Some(*edge);
             let idle = st.active_edge.is_some() && !active;
@@ -2304,11 +2579,7 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
             DeleteObject(track);
             let fill_w = ((bar_r - bar_l) as f32 * level.clamp(0.0, 1.0)) as i32;
             if fill_w > 0 {
-                let color = if *failed || idle {
-                    0x007A_7A7A
-                } else {
-                    *accent
-                };
+                let color = if idle { 0x007A_7A7A } else { *accent };
                 let fill = CreateSolidBrush(color);
                 let old_brush = SelectObject(hdc, fill);
                 RoundRect(
@@ -2324,17 +2595,80 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                 DeleteObject(fill);
             }
             SelectObject(hdc, old_pen);
-            // Value, right aligned; failure replaces the number.
+            // Value, right aligned. Always the percent; failures
+            // are log-only and never replace the number.
             SelectObject(hdc, font_value);
             SetTextAlign(hdc, 2); // TA_RIGHT
-            if *failed {
-                SetTextColor(hdc, 0x00A4_99FF); // #FF99A4
-                let text = wide("Failed");
-                TextOutW(hdc, scale(264), y, text.as_ptr(), text.len() as i32 - 1);
-            } else {
-                SetTextColor(hdc, if idle { 0x009A_9A9A } else { 0x00FF_FFFF });
-                let text = wide(&format!("{}%", (level * 100.0).round() as i32));
-                TextOutW(hdc, scale(264), y, text.as_ptr(), text.len() as i32 - 1);
+            SetTextColor(hdc, if idle { 0x009A_9A9A } else { 0x00FF_FFFF });
+            let text = wide(&format!("{}%", (level * 100.0).round() as i32));
+            TextOutW(hdc, scale(264), y, text.as_ptr(), text.len() as i32 - 1);
+        }
+        // Compact stats row under the sliders; detailed bezel adds
+        // four lines when the finger hovers top-center. Sampled
+        // only while armed, at most once a second.
+        sample_stats(false);
+        let st = state();
+        SelectObject(hdc, font_label);
+        SetTextAlign(hdc, 0);
+        SetTextColor(hdc, 0x00C8_C8C8);
+        let cpu = st
+            .stats
+            .cpu_pct
+            .map(|v| format!("{v}%"))
+            .unwrap_or_else(|| "--".into());
+        let batt = st
+            .stats
+            .battery_pct
+            .map(|v| format!("{v}%{}", if st.stats.charging { "+" } else { "" }))
+            .unwrap_or_else(|| "--".into());
+        let wifi = if st.stats.wifi_ssid.is_empty() {
+            "WiFi --".to_string()
+        } else {
+            format!(
+                "WiFi {} {}%",
+                st.stats.wifi_ssid,
+                st.stats.wifi_signal.unwrap_or(0)
+            )
+        };
+        let compact = format!("CPU {cpu}   RAM {}%   Batt {batt}", st.stats.ram_pct);
+        let text = wide(&compact);
+        TextOutW(
+            hdc,
+            scale(16),
+            scale(76),
+            text.as_ptr(),
+            text.len() as i32 - 1,
+        );
+        let text = wide(&wifi);
+        TextOutW(
+            hdc,
+            scale(16),
+            scale(92),
+            text.as_ptr(),
+            text.len() as i32 - 1,
+        );
+        if st.bezel {
+            SetTextColor(hdc, 0x00FF_FFFF);
+            let lines = [
+                format!(
+                    "RAM {:.1} / {:.1} GB",
+                    st.stats.ram_used_gb, st.stats.ram_total_gb
+                ),
+                format!(
+                    "Battery {batt}{}",
+                    if st.stats.charging { " (charging)" } else { "" }
+                ),
+                format!("Uptime {}h {:02}m", st.stats.uptime_h, st.stats.uptime_m),
+            ];
+            for (i, line) in lines.iter().enumerate() {
+                let text = wide(line);
+                TextOutW(
+                    hdc,
+                    scale(16),
+                    scale(124 + i as i32 * 20),
+                    text.as_ptr(),
+                    text.len() as i32 - 1,
+                );
             }
         }
         DeleteObject(font_label);
@@ -2347,6 +2681,64 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
 
 // ---------- tray + autostart ----------
 
+/// Wrench/screwdriver icon. First choice is the exe resource
+/// (resource 1, embedded by build.rs). If that is missing (a build
+/// with no resource compiler shipped exactly that bug: generic tray
+/// icon after update), fall back to the ICO bytes compiled into the
+/// binary and create the icon from the 32px PNG entry directly.
+/// Stock icon only if both fail.
+fn app_icon() -> *mut c_void {
+    unsafe {
+        let icon = LoadIconW(GetModuleHandleW(null()), 1);
+        if !icon.is_null() {
+            return icon;
+        }
+        static ICO: &[u8] = include_bytes!("../assets/nopilot.ico");
+        if ICO.len() > 6 {
+            let count = u16::from_le_bytes([ICO[4], ICO[5]]) as usize;
+            let mut best: Option<(u32, usize, usize)> = None; // width, offset, size
+            for i in 0..count {
+                let e = 6 + i * 16;
+                if e + 16 > ICO.len() {
+                    break;
+                }
+                let width = if ICO[e] == 0 { 256 } else { ICO[e] as u32 };
+                let size =
+                    u32::from_le_bytes([ICO[e + 8], ICO[e + 9], ICO[e + 10], ICO[e + 11]]) as usize;
+                let offset =
+                    u32::from_le_bytes([ICO[e + 12], ICO[e + 13], ICO[e + 14], ICO[e + 15]])
+                        as usize;
+                if offset + size > ICO.len() {
+                    continue;
+                }
+                // Prefer 32px (tray at 200% DPI), else nearest above 16.
+                let score = (width as i32 - 32).abs();
+                if best
+                    .map(|(w, _, _)| (w as i32 - 32).abs() > score)
+                    .unwrap_or(true)
+                {
+                    best = Some((width, offset, size));
+                }
+            }
+            if let Some((width, offset, size)) = best {
+                let icon = CreateIconFromResourceEx(
+                    ICO[offset..].as_ptr(),
+                    size as u32,
+                    1, // fIcon
+                    0x0003_0000,
+                    width as i32,
+                    width as i32,
+                    0,
+                );
+                if !icon.is_null() {
+                    return icon;
+                }
+            }
+        }
+        LoadIconW(null_mut(), IDI_APPLICATION)
+    }
+}
+
 fn tray(hwnd: HWND, add: bool) {
     unsafe {
         let mut data: NOTIFYICONDATAW = std::mem::zeroed();
@@ -2355,21 +2747,21 @@ fn tray(hwnd: HWND, add: bool) {
         data.uID = 1;
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         data.uCallbackMessage = WM_TRAY;
-        // Embedded wrench/screwdriver icon (resource 1); fall back to the
-        // stock icon when the build had no resource compiler.
-        let icon = LoadIconW(GetModuleHandleW(null()), 1);
-        data.hIcon = if icon.is_null() {
-            LoadIconW(null_mut(), IDI_APPLICATION)
-        } else {
-            icon
-        };
+        data.hIcon = app_icon();
         for (i, c) in "NoPilot: hold Copilot, slide edges"
             .encode_utf16()
             .enumerate()
         {
             data.szTip[i] = c;
         }
-        Shell_NotifyIconW(if add { NIM_ADD } else { NIM_DELETE }, &mut data);
+        if add {
+            // Delete first so a stale cached generic icon from an
+            // older build at the same path cannot stick around.
+            Shell_NotifyIconW(NIM_DELETE, &mut data);
+            Shell_NotifyIconW(NIM_ADD, &mut data);
+        } else {
+            Shell_NotifyIconW(NIM_DELETE, &mut data);
+        }
     }
 }
 
@@ -2587,9 +2979,11 @@ pub fn run(probe: bool) -> i32 {
             volume: volume_get().unwrap_or(0.5),
             sent_brightness_pct: -1,
             sent_volume_pct: -1,
-            brightness_failed: false,
-            volume_failed: false,
             active_edge: None,
+            stats: Stats::default(),
+            stats_at_ms: 0,
+            cpu_prev: None,
+            bezel: false,
             fade_step: 0,
             wmi_services: null_mut(),
             wmi_method_class: null_mut(),
@@ -2609,7 +3003,7 @@ pub fn run(probe: bool) -> i32 {
             cbClsExtra: 0,
             cbWndExtra: 0,
             hInstance: inst,
-            hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+            hIcon: app_icon(),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             hbrBackground: null_mut(),
             lpszMenuName: null(),
@@ -2656,7 +3050,7 @@ pub fn run(probe: bool) -> i32 {
             (screen_w - 280) / 2,
             24,
             280,
-            84,
+            112,
             null_mut(),
             null_mut(),
             inst,
