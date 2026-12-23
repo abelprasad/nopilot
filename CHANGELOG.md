@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.13
+
+- Compact overlay only: top bezel and its uptime row removed.
+  Holding the Copilot key shows sliders plus CPU, Memory,
+  Charging/Battery, and WiFi at fixed 280x200. Top-center pad
+  hover no longer expands anything.
+
 ## 0.2.12
 
 - Start Search shows NoPilot as an app: the Start Menu Programs

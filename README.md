@@ -45,8 +45,7 @@ and offers restart. While the repo is private it needs a token in
 
 1. Hold the Copilot key. A small overlay shows brightness and volume.
 2. Slide a finger along the left edge for brightness, right edge for volume.
-3. The overlay also shows CPU, RAM, battery, and WiFi; hover the
-   top-center of the pad for the detailed stats bezel.
+3. The overlay also shows CPU, RAM, battery, and WiFi.
    Control is relative: the level moves by how far your finger travels,
    so grabbing mid-edge never jumps.
 3. Release. Cursor returns to where it was, clicks work again.
@@ -106,8 +105,6 @@ changes the level by 60 points; lift and regrab to keep going.
 
 ## Roadmap
 
-- Top-edge bezel: hold the key, hover the top of the pad, system stats
-  overlay (CPU, RAM, battery, network), sampled only while visible.
 - iPhone sharing: LocalSend-protocol receiver as an optional module,
   off by default, accept prompt and PIN before any file lands.
 - Whatever else the laptop should have shipped with. See

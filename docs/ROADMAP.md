@@ -9,12 +9,11 @@ Hold Copilot, left edge brightness, right edge volume. Probe mode for
 hardware calibration. Gate: a full workday with zero false triggers and
 zero leaked clicks while armed.
 
-## 2. Stats bezel
+## 2. Compact stats (shipping)
 
-Hold the key, hover the top edge of the pad: a bezel overlay with CPU,
-RAM, battery, and network. Sampled only while visible, one-second
-interval, cached counters, destroyed on release. Feature flag `stats`,
-off by default until it proves it costs nothing at idle.
+Holding the key shows CPU, RAM, battery, and WiFi in the compact
+overlay, sampled only while visible. No expanded bezel: removed in
+0.2.13, the extra rows were redundant.
 
 ## 3. iPhone sharing
 
