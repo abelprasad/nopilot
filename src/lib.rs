@@ -195,6 +195,67 @@ pub fn normalize(value: u32, logical_min: i32, logical_max: i32) -> f32 {
     (v as f32 / span as f32).clamp(0.0, 1.0)
 }
 
+// ---------- updater core (pure, tested anywhere) ----------
+
+/// Parse "v1.2.3" / "1.2.3" into comparable parts. Missing parts are 0,
+/// non-numeric suffixes on a part are ignored ("3-beta" -> 3).
+pub fn parse_version(text: &str) -> [u64; 3] {
+    let text = text.trim().trim_start_matches('v');
+    let mut parts = [0u64; 3];
+    for (i, part) in text.split('.').take(3).enumerate() {
+        let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+        parts[i] = digits.parse().unwrap_or(0);
+    }
+    parts
+}
+
+/// True when `latest` is strictly newer than `current`.
+pub fn version_newer(latest: &str, current: &str) -> bool {
+    parse_version(latest) > parse_version(current)
+}
+
+/// Extract a top-level-ish string field from JSON without a parser.
+/// Finds `"field"` then the following `:` and quoted value. Good enough
+/// for the GitHub release payload fields NoPilot reads (tag_name and
+/// asset download URLs, which contain no escaped quotes).
+pub fn json_string_field(json: &str, field: &str) -> Option<String> {
+    let needle = format!("\"{field}\"");
+    let start = json.find(&needle)? + needle.len();
+    let rest = json[start..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+/// Download URL of a named release asset: locate `"name": "<asset>"`
+/// in the assets array, then the next browser_download_url after it.
+pub fn release_asset_url(json: &str, asset: &str) -> Option<String> {
+    let needle = format!("\"{asset}\"");
+    let mut search_from = 0;
+    loop {
+        let at = json[search_from..].find(&needle)? + search_from;
+        // The asset object lists name before its download URL; the
+        // release's own name field would not match an asset filename.
+        if let Some(url) = json_string_field(&json[at..], "browser_download_url") {
+            return Some(url);
+        }
+        search_from = at + needle.len();
+    }
+}
+
+/// First 64-hex-char SHA-256 digest in a checksum file's text
+/// ("<hash>  nopilot.exe" or a bare hash), lowercased.
+pub fn parse_sha256(text: &str) -> Option<String> {
+    for token in text.split_whitespace() {
+        let token = token.trim().to_ascii_lowercase();
+        if token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(token);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,6 +427,47 @@ mod tests {
         assert_eq!(c.sensitivity, 1.5);
         assert!(!c.arm_copilot);
         assert_eq!(Config::parse(""), Config::default());
+    }
+
+    #[test]
+    fn version_compare() {
+        assert!(version_newer("v0.2.0", "0.1.1"));
+        assert!(version_newer("0.1.2", "0.1.1"));
+        assert!(version_newer("1.0", "0.9.9"));
+        assert!(!version_newer("v0.1.1", "0.1.1"));
+        assert!(!version_newer("0.1.0", "0.1.1"));
+        assert_eq!(parse_version("v2.3"), [2, 3, 0]);
+    }
+
+    #[test]
+    fn release_json_fields() {
+        let json = r#"{"tag_name":"v0.2.0","name":"NoPilot 0.2.0","assets":[
+            {"name":"nopilot.exe","browser_download_url":"https://example.com/nopilot.exe"},
+            {"name":"nopilot.exe.sha256","browser_download_url":"https://example.com/nopilot.exe.sha256"}]}"#;
+        assert_eq!(
+            json_string_field(json, "tag_name").as_deref(),
+            Some("v0.2.0")
+        );
+        assert_eq!(
+            release_asset_url(json, "nopilot.exe").as_deref(),
+            Some("https://example.com/nopilot.exe")
+        );
+        assert_eq!(
+            release_asset_url(json, "nopilot.exe.sha256").as_deref(),
+            Some("https://example.com/nopilot.exe.sha256")
+        );
+        assert_eq!(release_asset_url(json, "missing.zip"), None);
+    }
+
+    #[test]
+    fn sha256_parse() {
+        let hash = "a".repeat(64);
+        assert_eq!(
+            parse_sha256(&format!("{hash}  nopilot.exe")).as_deref(),
+            Some(hash.as_str())
+        );
+        assert_eq!(parse_sha256("not a hash"), None);
+        assert_eq!(parse_sha256(&"g".repeat(64)), None);
     }
 
     #[test]
