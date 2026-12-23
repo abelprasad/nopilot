@@ -30,6 +30,27 @@ const WM_COMMAND: u32 = 0x0111;
 const WM_APP: u32 = 0x8000;
 const WM_TRAY: u32 = WM_APP + 1;
 pub const WM_RESTART_QUIT: u32 = WM_APP + 2;
+const WM_ARM: u32 = WM_APP + 3;
+const WM_DISARM: u32 = WM_APP + 4;
+const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_MOUSEHWHEEL: u32 = 0x020E;
+
+// Hook-thread shared state. The low-level hooks run on their own
+// thread with their own message loop: Windows silently removes
+// WH_*_LL hooks whose thread stalls (LowLevelHooksTimeout), and
+// the UI thread stalls on COM/WMI/WLAN during a slide. That is
+// how the cursor kept moving and the page kept scrolling while
+// armed even though the hook code swallowed everything. Hooks
+// now touch only these atomics and post to the main window.
+static ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ARM_SUPPRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static ARM_COPILOT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static PROBE_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MAIN_HWND: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static WHEEL_SWALLOWED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MOVE_SWALLOWED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+use std::sync::atomic::Ordering::SeqCst;
 const WM_RBUTTONUP: u32 = 0x0205;
 const WM_LBUTTONUP: u32 = 0x0202;
 
@@ -254,6 +275,8 @@ extern "system" {
     fn GetRawInputDeviceInfoW(dev: HANDLE, cmd: u32, data: *mut c_void, size: *mut u32) -> u32;
     fn GetCursorPos(p: *mut POINT) -> BOOL;
     fn GetAsyncKeyState(vk: i32) -> i16;
+    fn GetClipCursor(rect: *mut RECT) -> BOOL;
+    fn SetProcessDpiAwarenessContext(value: *mut c_void) -> BOOL;
     fn ClipCursor(rect: *const RECT) -> BOOL;
     fn DrawTextW(hdc: *mut c_void, text: *const u16, n: i32, rect: *mut RECT, format: u32) -> i32;
     fn SetCursorPos(x: i32, y: i32) -> BOOL;
@@ -2114,6 +2137,22 @@ fn resize_overlay() {
     }
 }
 
+/// Pin the cursor to the saved position and verify the clip
+/// actually took. Returns the clip rect Windows reports back.
+fn clip_to_saved() -> (bool, RECT) {
+    let st = state();
+    let clip = RECT {
+        left: st.saved_cursor.x,
+        top: st.saved_cursor.y,
+        right: st.saved_cursor.x + 1,
+        bottom: st.saved_cursor.y + 1,
+    };
+    let ok = unsafe { ClipCursor(&clip) } != 0;
+    let mut actual = RECT::default();
+    unsafe { GetClipCursor(&mut actual) };
+    (ok, actual)
+}
+
 fn apply(effect: Effect) {
     let st = state();
     match effect {
@@ -2129,16 +2168,22 @@ fn apply(effect: Effect) {
             }
             GetCursorPos(&mut st.saved_cursor);
             // Freeze the cursor for real: clip it to a 1px box at
-            // the saved position. The mouse hook alone cannot stop
-            // movement (the system moves the cursor before hooks
-            // run), and SetCursorPos per contact only snaps back.
-            let clip = RECT {
-                left: st.saved_cursor.x,
-                top: st.saved_cursor.y,
-                right: st.saved_cursor.x + 1,
-                bottom: st.saved_cursor.y + 1,
-            };
-            ClipCursor(&clip);
+            // the saved position, and verify via GetClipCursor.
+            // Re-asserted on every contact and once a second while
+            // armed, in case another app resets the clip.
+            ARMED.store(true, SeqCst);
+            WHEEL_SWALLOWED.store(0, SeqCst);
+            MOVE_SWALLOWED.store(0, SeqCst);
+            let (ok, actual) = clip_to_saved();
+            trace_line(format!(
+                "arm cursor=({},{}) clip_ok={ok} clip=({},{})-({},{})",
+                st.saved_cursor.x,
+                st.saved_cursor.y,
+                actual.left,
+                actual.top,
+                actual.right,
+                actual.bottom
+            ));
             st.brightness = brightness_get().unwrap_or(st.brightness);
             st.volume = volume_get().unwrap_or(st.volume);
             st.sent_brightness_pct = (st.brightness * 100.0).round() as i32;
@@ -2152,6 +2197,12 @@ fn apply(effect: Effect) {
             }
         },
         Effect::Disarmed => unsafe {
+            ARMED.store(false, SeqCst);
+            trace_line(format!(
+                "disarm wheel_swallowed={} move_swallowed={}",
+                WHEEL_SWALLOWED.load(SeqCst),
+                MOVE_SWALLOWED.load(SeqCst)
+            ));
             save_gesture_trace();
             st.active_edge = None;
             st.bezel = false;
@@ -2212,10 +2263,12 @@ fn apply(effect: Effect) {
 }
 
 unsafe extern "system" fn keyboard_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    // Hook thread: atomics + PostMessage only, never State, never
+    // COM/WMI/paint. A stalled LL hook thread gets the hook
+    // silently removed by Windows.
     if code >= 0 {
         let kb = &*(l as *const KBDLLHOOKSTRUCT);
-        let st = state();
-        if st.probe {
+        if PROBE_MODE.load(SeqCst) {
             println!(
                 "key vk=0x{:02X} scan=0x{:02X} flags=0x{:02X} {}",
                 kb.vkCode,
@@ -2228,63 +2281,92 @@ unsafe extern "system" fn keyboard_hook(code: i32, w: WPARAM, l: LPARAM) -> LRES
                 }
             );
         }
-        let arm_vk = if st.cfg.arm_copilot {
+        let arm_vk = if ARM_COPILOT.load(SeqCst) {
             VK_F23
         } else {
             VK_CAPITAL
         };
         let key_down = w == WM_KEYDOWN as usize || w == WM_SYSKEYDOWN as usize;
+        let main = MAIN_HWND.load(SeqCst) as HWND;
         // Screenshot whitelist: PrintScreen, or Win+Shift+S.
-        // The hook never swallowed these keys, but while armed
-        // ClipCursor pins the cursor and the mouse hook swallows
-        // move/click, so Snipping Tool opened and could not
-        // select a region: the screenshot button looked dead.
-        // Disarm first (releases ClipCursor, restores cursor),
-        // suppress re-arm from F23 auto-repeat while Copilot is
-        // still held, and pass the key through untouched.
+        // While armed ClipCursor pins the cursor and the mouse
+        // hook swallows move/click, so Snipping Tool opened and
+        // could not select a region. Release the clip here on
+        // the hook thread (immediate, no race with the snip UI),
+        // suppress re-arm from F23 auto-repeat, pass key through.
         let win_down = GetAsyncKeyState(VK_LWIN) < 0 || GetAsyncKeyState(VK_RWIN) < 0;
         let shift_down = GetAsyncKeyState(VK_SHIFT) < 0;
         let screenshot = kb.vkCode == VK_SNAPSHOT || (kb.vkCode == VK_S && win_down && shift_down);
-        if screenshot && key_down && st.machine.armed {
-            st.arm_suppressed = true;
-            let e = st.machine.disarm();
-            apply(e);
-            trace_line(format!(
-                "screenshot-whitelist vk=0x{:02X} disarmed, cursor released",
-                kb.vkCode
-            ));
+        if screenshot && key_down && ARMED.load(SeqCst) {
+            ARM_SUPPRESSED.store(true, SeqCst);
+            ARMED.store(false, SeqCst);
+            ClipCursor(null());
+            PostMessageW(main, WM_DISARM, 0, 0);
             return CallNextHookEx(null_mut(), code, w, l);
         }
-        if kb.vkCode == arm_vk && !st.paused {
+        if kb.vkCode == arm_vk && !PAUSED.load(SeqCst) {
             if key_down {
-                if !st.arm_suppressed {
-                    let e = st.machine.arm();
-                    apply(e);
+                if !ARM_SUPPRESSED.load(SeqCst) && !ARMED.swap(true, SeqCst) {
+                    PostMessageW(main, WM_ARM, 0, 0);
                 }
             } else if w == WM_KEYUP as usize || w == WM_SYSKEYUP as usize {
-                st.arm_suppressed = false;
-                let e = st.machine.disarm();
-                apply(e);
+                ARM_SUPPRESSED.store(false, SeqCst);
+                ARMED.store(false, SeqCst);
+                ClipCursor(null());
+                PostMessageW(main, WM_DISARM, 0, 0);
             }
             return 1; // swallow: Copilot app never opens, Caps never toggles
         }
-        if kb.vkCode == VK_ESCAPE && st.machine.armed {
-            st.arm_suppressed = true;
-            let e = st.machine.disarm();
-            apply(e);
+        if kb.vkCode == VK_ESCAPE && ARMED.load(SeqCst) {
+            ARM_SUPPRESSED.store(true, SeqCst);
+            ARMED.store(false, SeqCst);
+            ClipCursor(null());
+            PostMessageW(main, WM_DISARM, 0, 0);
         }
     }
     CallNextHookEx(null_mut(), code, w, l)
 }
 
 unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if code >= 0 && state().machine.armed {
+    if code >= 0 && ARMED.load(SeqCst) {
         // Swallow everything while armed: move, clicks, wheel.
-        // ClipCursor does the actual freezing; this stops apps
-        // seeing hover/click/wheel from the sliding finger.
+        // Counted so the gesture trace proves wheel/move events
+        // were eaten instead of scrolling the page.
+        match w as u32 {
+            WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+                WHEEL_SWALLOWED.fetch_add(1, SeqCst);
+            }
+            WM_MOUSEMOVE => {
+                MOVE_SWALLOWED.fetch_add(1, SeqCst);
+            }
+            _ => {}
+        }
         return 1;
     }
     CallNextHookEx(null_mut(), code, w, l)
+}
+
+/// Dedicated hook thread: installs both LL hooks and pumps its
+/// own message loop, so UI-thread stalls (COM volume, WMI
+/// brightness, WLAN stats) can never get the hooks removed by
+/// the LowLevelHooksTimeout watchdog.
+fn hook_thread() {
+    unsafe {
+        let inst = GetModuleHandleW(null());
+        let kb = SetWindowsHookExW(WH_KEYBOARD_LL, keyboard_hook, inst, 0);
+        let mouse = SetWindowsHookExW(WH_MOUSE_LL, mouse_hook, inst, 0);
+        if kb.is_null() || mouse.is_null() {
+            eprintln!("hook install failed: {}", GetLastError());
+            return;
+        }
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        UnhookWindowsHookEx(kb);
+        UnhookWindowsHookEx(mouse);
+    }
 }
 
 // ---------- Raw Input contact parsing ----------
@@ -2618,6 +2700,21 @@ fn handle_contact(pc: ParsedContact) {
             resize_overlay();
         }
     }
+    if st.machine.armed {
+        // Cursor must not move while armed. Measure drift, trace
+        // it as evidence, re-assert the clip on every contact.
+        let mut pos = POINT::default();
+        unsafe { GetCursorPos(&mut pos) };
+        let drift = (pos.x - st.saved_cursor.x).abs() + (pos.y - st.saved_cursor.y).abs();
+        if drift > 2 {
+            trace_line(format!(
+                "cursor-drift pos=({},{}) saved=({},{}) reclipping",
+                pos.x, pos.y, st.saved_cursor.x, st.saved_cursor.y
+            ));
+            unsafe { SetCursorPos(st.saved_cursor.x, st.saved_cursor.y) };
+        }
+        clip_to_saved();
+    }
     let before = st.machine.slide.map(|s| (s.edge, s.contact_id));
     let levels = (st.brightness, st.volume);
     let cfg = st.cfg;
@@ -2664,6 +2761,12 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
     if m == WM_TIMER && w == 2 {
         let st = state();
         if st.machine.armed {
+            clip_to_saved();
+            trace_line(format!(
+                "armed-check wheel_swallowed={} move_swallowed={}",
+                WHEEL_SWALLOWED.load(SeqCst),
+                MOVE_SWALLOWED.load(SeqCst)
+            ));
             sample_stats(false);
             InvalidateRect(h, null(), 1);
         } else {
@@ -3174,7 +3277,10 @@ fn tray_menu(hwnd: HWND) {
             1 => {
                 let st = state();
                 st.paused = !st.paused;
+                PAUSED.store(st.paused, SeqCst);
                 if st.paused {
+                    ARMED.store(false, SeqCst);
+                    unsafe { ClipCursor(null()) };
                     let e = st.machine.disarm();
                     apply(e);
                 }
@@ -3230,6 +3336,16 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             handle_raw_input(l);
             0
         }
+        WM_ARM => {
+            let e = state().machine.arm();
+            apply(e);
+            0
+        }
+        WM_DISARM => {
+            let e = state().machine.disarm();
+            apply(e);
+            0
+        }
         WM_RESTART_QUIT => {
             // Updater launched the new version; leave the tray cleanly.
             tray(h, false);
@@ -3276,6 +3392,11 @@ fn load_config() -> Config {
 
 pub fn run(probe: bool) -> i32 {
     unsafe {
+        // Per-monitor DPI aware v2 (-4): without it GetCursorPos /
+        // ClipCursor coordinates are virtualized at 125/150%
+        // scaling and the 1px clip box lands in the wrong place,
+        // so the cursor visibly wanders while armed.
+        SetProcessDpiAwarenessContext(-4isize as *mut c_void);
         CoInitializeEx(null_mut(), 2); // COINIT_APARTMENTTHREADED
         if !probe {
             // GUI subsystem: no console exists to hide. The mutex also
@@ -3409,12 +3530,10 @@ pub fn run(probe: bool) -> i32 {
             return 1;
         }
 
-        state().kb_hook = SetWindowsHookExW(WH_KEYBOARD_LL, keyboard_hook, inst, 0);
-        state().mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, mouse_hook, inst, 0);
-        if state().kb_hook.is_null() || state().mouse_hook.is_null() {
-            eprintln!("hook install failed: {}", GetLastError());
-            return 1;
-        }
+        ARM_COPILOT.store(state().cfg.arm_copilot, SeqCst);
+        PROBE_MODE.store(probe, SeqCst);
+        MAIN_HWND.store(hwnd as usize, SeqCst);
+        std::thread::spawn(hook_thread);
 
         if probe {
             probe_diagnostics();
@@ -3430,8 +3549,6 @@ pub fn run(probe: bool) -> i32 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        UnhookWindowsHookEx(state().kb_hook);
-        UnhookWindowsHookEx(state().mouse_hook);
         DestroyWindow(overlay);
         DestroyWindow(hwnd);
         0
