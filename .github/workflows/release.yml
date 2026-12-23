@@ -18,6 +18,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test
       - run: cargo build --release
+
+      - name: Verify exe icon resource embedded
+        shell: pwsh
+        run: |
+          $bytes = [IO.File]::ReadAllBytes("target/release/nopilot.exe")
+          $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+          $magic = [BitConverter]::ToUInt16($bytes, $pe + 24)
+          $dirBase = $pe + 24 + $(if ($magic -eq 0x20B) { 112 } else { 96 })
+          $rsrcRva = [BitConverter]::ToUInt32($bytes, $dirBase + 16)
+          $rsrcSize = [BitConverter]::ToUInt32($bytes, $dirBase + 20)
+          Write-Host "resource directory RVA=$rsrcRva size=$rsrcSize"
+          if ($rsrcRva -eq 0 -or $rsrcSize -eq 0) { throw "exe has no embedded icon resource (generic icon bug)" }
       - name: Stage exe and checksum
         shell: pwsh
         run: |
