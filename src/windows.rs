@@ -2245,23 +2245,27 @@ fn sample_stats(force: bool) {
     }
 }
 
-/// Compact overlay only: fixed 280x168, edge slabs + rings.
+/// Compact overlay only: simple sliders + stats rings, 300x204
+/// logical px, scaled by window DPI so text never clips.
 fn resize_overlay() {
     let st = state();
     if st.overlay.is_null() {
         return;
     }
     let screen_w = unsafe { GetSystemMetrics(0) };
-    let height = 168;
+    let dpi = unsafe { GetDpiForWindow(st.overlay) };
+    let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+    let w = (300.0 * scale).round() as i32;
+    let h = (204.0 * scale).round() as i32;
     unsafe {
         // SWP_NOZORDER | SWP_NOACTIVATE
         SetWindowPos(
             st.overlay,
             null_mut(),
-            (screen_w - 280) / 2,
-            16,
-            280,
-            height,
+            (screen_w - w) / 2,
+            (16.0 * scale).round() as i32,
+            w,
+            h,
             0x4 | 0x10,
         );
         InvalidateRect(st.overlay, null(), 1);
@@ -2952,12 +2956,12 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
         return 0;
     }
     if m == WM_PAINT {
-        // Edges design (Opus 5.6 brainstorm + separate review):
-        // vertical gradient slabs mirror the touchpad edges, hero
-        // number center, gradient activity rings for stats. Shape
-        // pass is a pure-Rust coverage rasterizer (nopilot::overlay)
-        // into a DIB; GDI draws text on top. No Direct2D, no GPU
-        // state, buffer freed every paint. Compact only, 280x168.
+        // Simple design (Opus 5.6 brainstorm + separate review):
+        // two thin flat sliders, compact stats with small
+        // colorful rings, WiFi line. No slabs, no hero number.
+        // Shape pass is a pure-Rust coverage rasterizer
+        // (nopilot::overlay) into a cached DIB; GDI draws text on
+        // top. No Direct2D, no GPU state. Compact only, 300x204.
         let mut ps = PAINTSTRUCT {
             hdc: null_mut(),
             fErase: 0,
@@ -2985,12 +2989,11 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
         let scale_f = dpi as f32 / 96.0;
         let scale = |v: i32| (v as f32 * scale_f).round() as i32;
         // COLORREF is 0x00BBGGRR.
-        const TEXT1: u32 = 0x00FF_FFFF; // #FFFFFF
-        const TEXT2: u32 = 0x009D_9898; // #98989D
-        const AMBER_TOP: u32 = 0x0038_B9FF; // #FFB938
-        const BLUE_TOP: u32 = 0x00FF_C264; // #64C2FF
-        const DARK: u32 = 0x001E_1C1C; // #1C1C1E
-        const ICON_DIM: u32 = 0x00D6_D1D1; // #D1D1D6
+        const TEXT1: u32 = 0x00F7_F5F5; // #F5F5F7
+        const TEXT2: u32 = 0x009F_9898; // #98989F
+        const TEXT_DIM: u32 = 0x0080_7E7E; // #7E7E80
+        const AMBER: u32 = 0x000A_9FFF; // #FF9F0A
+        const BLUE: u32 = 0x00FF_840A; // #0A84FF
         const GREEN: u32 = 0x0058_D130; // #30D158
         const RED_TEXT: u32 = 0x0061_69FF; // #FF6961
 
@@ -3071,73 +3074,122 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                 }
             }
             st.font_cache = [
-                mkfont(48, 600, "Segoe UI Semibold"),
-                mkfont(28, 600, "Segoe UI Semibold"),
-                mkfont(13, 400, "Segoe UI"),
+                mkfont(14, 400, "Segoe UI"),
+                mkfont(14, 600, "Segoe UI Semibold"),
+                mkfont(14, 600, "Segoe UI Semibold"),
                 mkfont(13, 600, "Segoe UI Semibold"),
                 mkfont(11, 400, "Segoe UI"),
                 mkfont(12, 400, "Segoe UI"),
-                mkfont(20, 400, "Segoe MDL2 Assets"),
+                mkfont(16, 400, "Segoe MDL2 Assets"),
                 mkfont(14, 400, "Segoe MDL2 Assets"),
             ];
             st.font_dpi = dpi;
         }
-        let [font_hero, font_idle, font_name, font_ring, font_caption, font_wifi, font_icon, font_wifi_icon] =
+        let [font_name, font_name_active, font_value, font_ring, font_caption, font_wifi, font_icon, font_wifi_icon] =
             st.font_cache;
 
-        // Centered text with its baseline at `baseline` (96-DPI px).
-        // DT_SINGLELINE|DT_CENTER|DT_NOPREFIX|DT_END_ELLIPSIS.
+        // Text helpers, positions in 96-DPI px. Rects get real
+        // headroom above and below the baseline so nothing clips
+        // (the old hero number clipped at the card top).
+        // DT_SINGLELINE|DT_NOPREFIX|DT_END_ELLIPSIS|DT_BOTTOM.
+        let draw = |text: &str,
+                    left: i32,
+                    right: i32,
+                    baseline: i32,
+                    align: u32,
+                    font: *mut c_void,
+                    color: u32| {
+            SelectObject(mem, font);
+            SetTextColor(mem, color);
+            let mut rect = RECT {
+                left: scale(left),
+                top: scale(baseline - 28),
+                right: scale(right),
+                bottom: scale(baseline + 5),
+            };
+            let t = wide(text);
+            DrawTextW(
+                mem,
+                t.as_ptr(),
+                t.len() as i32 - 1,
+                &mut rect,
+                0x20 | align | 0x800 | 0x8000 | 0x8,
+            );
+        };
         let draw_center =
             |text: &str, cx: i32, baseline: i32, half_w: i32, font: *mut c_void, color: u32| {
-                SelectObject(mem, font);
-                SetTextColor(mem, color);
-                let mut rect = RECT {
-                    left: scale(cx - half_w),
-                    top: scale(baseline) - scale(60),
-                    right: scale(cx + half_w),
-                    bottom: scale(baseline),
-                };
-                let t = wide(text);
-                DrawTextW(
-                    mem,
-                    t.as_ptr(),
-                    t.len() as i32 - 1,
-                    &mut rect,
-                    0x20 | 0x1 | 0x800 | 0x8000 | 0x8, // + DT_BOTTOM
-                );
+                draw(text, cx - half_w, cx + half_w, baseline, 0x1, font, color)
             };
 
         let bri_pct = (st.brightness * 100.0).round() as i32;
         let vol_pct = (st.volume * 100.0).round() as i32;
-        match st.active_edge {
-            Some(edge) => {
-                let (value, name, color) = match edge {
-                    Edge::Brightness => (bri_pct, "Brightness", TEXT1),
-                    Edge::Volume => {
-                        if st.muted {
-                            (vol_pct, "Muted", TEXT2)
-                        } else {
-                            (vol_pct, "Volume", TEXT1)
-                        }
+        // Slider rows: icon + name left, percent right, bar under
+        // (shape pass). Sliding dims the other row, layout fixed.
+        let rows = [
+            (
+                "\u{E706}",
+                "Brightness",
+                format!("{bri_pct}%"),
+                34,
+                Edge::Brightness,
+                AMBER,
+            ),
+            (
+                if st.muted {
+                    "\u{E74F}"
+                } else {
+                    match vol_pct {
+                        0 => "\u{E992}",
+                        1..=33 => "\u{E993}",
+                        34..=66 => "\u{E994}",
+                        _ => "\u{E995}",
                     }
-                };
-                draw_center(&value.to_string(), 140, 46, 72, font_hero, color);
-                draw_center(name, 140, 62, 72, font_name, TEXT2);
-            }
-            None => {
-                draw_center(&bri_pct.to_string(), 104, 46, 36, font_idle, TEXT1);
-                draw_center("Brightness", 104, 62, 36, font_name, TEXT2);
-                let vol_color = if st.muted { TEXT2 } else { TEXT1 };
-                draw_center(&vol_pct.to_string(), 176, 46, 36, font_idle, vol_color);
-                draw_center(
-                    if st.muted { "Muted" } else { "Volume" },
-                    176,
-                    62,
-                    36,
-                    font_name,
-                    TEXT2,
-                );
-            }
+                },
+                "Volume",
+                if st.muted {
+                    "Muted".to_string()
+                } else {
+                    format!("{vol_pct}%")
+                },
+                78,
+                Edge::Volume,
+                BLUE,
+            ),
+        ];
+        for (glyph, name, value, baseline, edge, accent) in rows {
+            let dim = st.active_edge.is_some() && st.active_edge != Some(edge);
+            let active = st.active_edge == Some(edge);
+            let name_color = if dim { TEXT_DIM } else { TEXT1 };
+            let icon_color = if dim {
+                TEXT_DIM
+            } else if edge == Edge::Volume && st.muted {
+                TEXT2
+            } else {
+                accent
+            };
+            draw_center(glyph, 28, baseline, 12, font_icon, icon_color);
+            draw(
+                name,
+                44,
+                220,
+                baseline,
+                0x0,
+                if active { font_name_active } else { font_name },
+                name_color,
+            );
+            draw(
+                &value,
+                200,
+                280,
+                baseline,
+                0x2,
+                font_value,
+                if dim || (edge == Edge::Volume && st.muted) {
+                    TEXT_DIM
+                } else {
+                    TEXT1
+                },
+            );
         }
 
         // Ring values + captions. Centers shared with rasterizer.
@@ -3166,11 +3218,11 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
         }
         for (i, (value, caption, vcolor, ccolor)) in ring_labels.iter().enumerate() {
             let cx = centers[i] as i32;
-            draw_center(value, cx, 97, 26, font_ring, *vcolor);
-            draw_center(caption, cx, 125, 26, font_caption, *ccolor);
+            draw_center(value, cx, 139, 26, font_ring, *vcolor);
+            draw_center(caption, cx, 170, 40, font_caption, *ccolor);
         }
 
-        // WiFi row: strength glyph + SSID, centered as a group.
+        // WiFi line: strength glyph + SSID + signal, centered.
         let wifi_glyph = if st.stats.wifi_ssid.is_empty() {
             "\u{E701}"
         } else {
@@ -3181,6 +3233,7 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                 _ => "\u{E701}",
             }
         };
+        // Glyph shows strength; no signal percent (false precision).
         let wifi_text = if st.stats.wifi_ssid.is_empty() {
             "No Wi-Fi".to_string()
         } else {
@@ -3190,81 +3243,19 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
         let mut extent = POINT::default();
         let wt = wide(&wifi_text);
         GetTextExtentPoint32W(mem, wt.as_ptr(), wt.len() as i32 - 1, &mut extent);
-        let text_w = (extent.x / scale_f.max(0.01) as i32).min(122);
+        let text_w = ((extent.x as f32 / scale_f) as i32).min(220);
         let group_w = 14 + 6 + text_w;
-        let gx = 140 - group_w / 2;
-        draw_center(wifi_glyph, gx + 7, 151, 10, font_wifi_icon, TEXT2);
-        {
-            SelectObject(mem, font_wifi);
-            SetTextColor(mem, TEXT2);
-            let mut rect = RECT {
-                left: scale(gx + 20),
-                top: scale(151) - scale(30),
-                right: scale(gx + 20 + 122),
-                bottom: scale(151),
-            };
-            DrawTextW(
-                mem,
-                wt.as_ptr(),
-                wt.len() as i32 - 1,
-                &mut rect,
-                0x20 | 0x800 | 0x8000 | 0x8,
-            );
-        }
-
-        // Slab icons with waterline invert: glyph drawn twice with
-        // complementary clips, dark below the fill line, accent
-        // above. Dimmed/muted slabs get a solid light glyph.
-        let vol_glyph = if st.muted {
-            "\u{E74F}"
-        } else {
-            match vol_pct {
-                0 => "\u{E992}",
-                1..=33 => "\u{E993}",
-                34..=66 => "\u{E994}",
-                _ => "\u{E995}",
-            }
-        };
-        let icons = [
-            (
-                24,
-                "\u{E706}",
-                st.display_brightness,
-                AMBER_TOP,
-                st.active_edge != Some(Edge::Volume),
-            ),
-            (
-                236,
-                vol_glyph,
-                st.display_volume,
-                BLUE_TOP,
-                st.active_edge != Some(Edge::Brightness) && !st.muted,
-            ),
-        ];
-        for (x, glyph, level, accent, full) in icons {
-            if full {
-                let fill_h = (144.0 * level.clamp(0.0, 1.0)).round() as i32;
-                let waterline = 12 + 144 - fill_h;
-                // Above the line: accent.
-                SaveDC(mem);
-                IntersectClipRect(mem, scale(x - 4), 0, scale(x + 24), scale(waterline));
-                draw_center(glyph, x + 10, 146, 14, font_icon, accent);
-                RestoreDC(mem, -1);
-                // Below the line: dark on the fill.
-                SaveDC(mem);
-                IntersectClipRect(
-                    mem,
-                    scale(x - 4),
-                    scale(waterline),
-                    scale(x + 24),
-                    scale(168),
-                );
-                draw_center(glyph, x + 10, 146, 14, font_icon, DARK);
-                RestoreDC(mem, -1);
-            } else {
-                draw_center(glyph, x + 10, 146, 14, font_icon, ICON_DIM);
-            }
-        }
+        let gx = 150 - group_w / 2;
+        draw_center(wifi_glyph, gx + 7, 192, 10, font_wifi_icon, TEXT2);
+        draw(
+            &wifi_text,
+            gx + 20,
+            gx + 20 + 220,
+            192,
+            0x0,
+            font_wifi,
+            TEXT2,
+        );
 
         BitBlt(hdc, 0, 0, pw as i32, ph as i32, mem, 0, 0, 0x00CC_0020); // SRCCOPY
         SelectObject(mem, old_bmp);
@@ -3769,10 +3760,10 @@ pub fn run(probe: bool) -> i32 {
             overlay_class.as_ptr(),
             wide("NoPilot").as_ptr(),
             WS_POPUP,
-            (screen_w - 280) / 2,
+            (screen_w - 300) / 2,
             16,
-            280,
-            168,
+            300,
+            204,
             null_mut(),
             null_mut(),
             inst,
