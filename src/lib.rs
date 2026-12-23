@@ -2,6 +2,8 @@
 //! The Windows shell (hooks, Raw Input, overlay, audio, brightness)
 //! lives in the binary and feeds contacts into this state machine.
 
+pub mod overlay;
+
 /// Which edge slider a contact belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Edge {
