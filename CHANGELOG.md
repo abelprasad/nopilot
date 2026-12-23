@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.2.18
+
+- Bottom row, same format three times under the rings: WiFi
+  SSID, Bluetooth (connected device name, "N devices", or
+  "Bluetooth" when nothing is connected), and compact uptime
+  ("45m", "3h 12m", "2d 4h"). Bluetooth uses remembered and
+  connected devices only, no inquiry scan, sampled at most
+  every 5 seconds while the overlay is visible.
+- Plugged in is not charging: the battery caption now reads
+  Charging only when the battery flag says so, Plugged when on
+  AC power but not charging, with a bolt icon beside it.
+- Stats accuracy: CPU shows the raw measured 1-second busy
+  percent with no smoothing lag, memory percent is computed
+  exact from total and available physical memory instead of
+  the approximate dwMemoryLoad, and selftest prints stats
+  lines (memory MiB, battery flag, WiFi signal, Bluetooth,
+  uptime) to compare against Task Manager.
+
 ## 0.2.17
 
 - Overlay color fix: the DIB copy swapped red and blue, so the
