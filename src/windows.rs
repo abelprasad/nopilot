@@ -427,6 +427,8 @@ extern "system" {
     fn GlobalMemoryStatusEx(buf: *mut MEMORYSTATUSEX) -> BOOL;
     fn GetSystemPowerStatus(buf: *mut SYSTEM_POWER_STATUS) -> BOOL;
     fn GetTickCount64() -> u64;
+    fn QueryPerformanceCounter(count: *mut i64) -> BOOL;
+    fn QueryPerformanceFrequency(freq: *mut i64) -> BOOL;
     fn CreateProcessW(
         app: *const u16,
         cmd: *mut u16,
@@ -836,16 +838,48 @@ fn volume_get() -> Option<f32> {
 /// first (best effort: SetMute returns S_FALSE=1 when already
 /// unmuted, which is success, never an error): a slider that moves
 /// while muted looks broken.
+/// Cached IAudioEndpointVolume per role. Creating the enumerator,
+/// device, activation, device ID, and friendly name on every
+/// percent of a slide was the volume stutter: COM setup cost paid
+/// at finger speed. Cache the endpoint, drop it on any failure so
+/// the caller's reacquire-and-retry gets a fresh one. Single UI
+/// thread only, like the rest of the shell state.
+static mut VOL_CACHE: [*mut c_void; 2] = [null_mut(), null_mut()];
+
+unsafe fn cached_endpoint_volume(role: u32) -> (*mut c_void, i32) {
+    let slot = &mut *addr_of_mut!(VOL_CACHE);
+    let idx = (role as usize).min(1);
+    if !slot[idx].is_null() {
+        return (slot[idx], 0);
+    }
+    let mut diag = VolDiag::default();
+    let vol = endpoint_volume(role, &mut diag);
+    if vol.is_null() {
+        let hr = [diag.hr_create, diag.hr_default, diag.hr_activate]
+            .into_iter()
+            .find(|&hr| hr < 0 && hr != HR_NOT_ATTEMPTED)
+            .unwrap_or(-1);
+        return (null_mut(), hr);
+    }
+    slot[idx] = vol;
+    (vol, 0)
+}
+
+unsafe fn drop_cached_endpoint(role: u32) {
+    let slot = &mut *addr_of_mut!(VOL_CACHE);
+    let idx = (role as usize).min(1);
+    if !slot[idx].is_null() {
+        release(slot[idx]);
+        slot[idx] = null_mut();
+    }
+}
+
 fn volume_set_role(role: u32, level: f32) -> i32 {
     let target = level.clamp(0.0, 1.0);
-    let mut diag = VolDiag::default();
     unsafe {
-        let vol = endpoint_volume(role, &mut diag);
+        let (vol, hr) = cached_endpoint_volume(role);
         if vol.is_null() {
-            return [diag.hr_create, diag.hr_default, diag.hr_activate]
-                .into_iter()
-                .find(|&hr| hr < 0 && hr != HR_NOT_ATTEMPTED)
-                .unwrap_or(-1);
+            return hr;
         }
         // SetMute(false) vtable 14
         type SetMute = unsafe extern "system" fn(*mut c_void, i32, *const c_void) -> i32;
@@ -867,7 +901,7 @@ fn volume_set_role(role: u32, level: f32) -> i32 {
         let f: Set = std::mem::transmute(com_call(vol, 7));
         let hr = f(vol, target, null());
         if hr < 0 {
-            release(vol);
+            drop_cached_endpoint(role);
             return hr;
         }
         // GetMasterVolumeLevelScalar vtable 9, readback verify.
@@ -876,7 +910,6 @@ fn volume_set_role(role: u32, level: f32) -> i32 {
         let mut readback = -1f32;
         let hr_get = get(vol, &mut readback);
         if hr_get >= 0 && (readback - target).abs() <= tolerance {
-            release(vol);
             return 0;
         }
         // Scalar set was ignored or landed far off: drive hardware steps.
@@ -901,7 +934,7 @@ fn volume_set_role(role: u32, level: f32) -> i32 {
                     down(vol, null())
                 };
                 if hr < 0 {
-                    release(vol);
+                    drop_cached_endpoint(role);
                     return hr;
                 }
                 // Confirm the index actually moved; a driver that
@@ -920,11 +953,10 @@ fn volume_set_role(role: u32, level: f32) -> i32 {
             }
             let mut readback = -1f32;
             if get(vol, &mut readback) >= 0 && (readback - target).abs() <= tolerance {
-                release(vol);
                 return 0;
             }
         }
-        release(vol);
+        drop_cached_endpoint(role);
         // Set accepted but readback never moved: report E_FAIL so the
         // caller tries the next strategy instead of pretending.
         0x8000_4005u32 as i32
@@ -1342,22 +1374,52 @@ fn snap_supported(supported: &[u8], want_pct: i32) -> u8 {
     }
 }
 
-/// IOCTL set + readback verify. Ok(true) = level confirmed moved.
-fn brightness_set_ioctl(pct: i32) -> Result<bool, u32> {
+/// Cached LCD handle + supported levels. The old path paid three
+/// CreateFile opens and five IOCTLs per percent of a slide
+/// (query supported, set, query verify), which is the brightness
+/// stutter. Fast path: one set IOCTL + one verify query on the
+/// cached handle. Cache drops on any error so the next call
+/// reopens and re-queries. Single UI thread only.
+static mut LCD_CACHE: HANDLE = null_mut();
+static mut LCD_SUPPORTED: Vec<u8> = Vec::new();
+
+unsafe fn lcd_cached() -> Result<HANDLE, u32> {
+    let handle = &mut *addr_of_mut!(LCD_CACHE);
+    if !handle.is_null() && *handle as isize != -1 {
+        return Ok(*handle);
+    }
     let mut diag = BriDiag::default();
     let _ = brightness_query_ioctl(&mut diag);
     if diag.open_error != 0 {
         return Err(diag.open_error);
     }
-    let value = snap_supported(&diag.supported, pct);
+    *addr_of_mut!(LCD_SUPPORTED) = diag.supported;
     let (dev, _, open_error) = lcd();
     if dev as isize == -1 {
         return Err(open_error);
     }
-    let input = [3u8, value, value]; // DISPLAYPOLICY_BOTH
-    let mut returned = 0u32;
-    let ok = unsafe {
-        DeviceIoControl(
+    *handle = dev;
+    Ok(dev)
+}
+
+unsafe fn lcd_drop_cache() {
+    let handle = &mut *addr_of_mut!(LCD_CACHE);
+    if !handle.is_null() && *handle as isize != -1 {
+        CloseHandle(*handle);
+    }
+    *handle = null_mut();
+    (*addr_of_mut!(LCD_SUPPORTED)).clear();
+}
+
+/// IOCTL set + readback verify. Ok(true) = level confirmed moved.
+fn brightness_set_ioctl(pct: i32) -> Result<bool, u32> {
+    unsafe {
+        let dev = lcd_cached()?;
+        let supported = (*addr_of_mut!(LCD_SUPPORTED)).clone();
+        let value = snap_supported(&supported, pct);
+        let input = [3u8, value, value]; // DISPLAYPOLICY_BOTH
+        let mut returned = 0u32;
+        let ok = DeviceIoControl(
             dev,
             IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS,
             input.as_ptr() as *mut c_void,
@@ -1366,34 +1428,42 @@ fn brightness_set_ioctl(pct: i32) -> Result<bool, u32> {
             0,
             &mut returned,
             null_mut(),
-        )
-    };
-    let err = if ok == 0 {
-        unsafe { GetLastError() }
-    } else {
-        0
-    };
-    unsafe { CloseHandle(dev) };
-    if ok == 0 {
-        return Err(err);
-    }
-    // Verify with tolerance: some drivers accept the IOCTL and
-    // ignore it, but others report a nearby supported level or lag
-    // a step behind while sliding. Exact-match readback produced
-    // intermittent false failures while brightness visibly moved.
-    // Within one supported step (or 6 points) counts as confirmed.
-    let step = diag
-        .supported
-        .windows(2)
-        .map(|w| (w[1] as i32 - w[0] as i32).abs())
-        .max()
-        .unwrap_or(0);
-    let tolerance = step.max(6);
-    let mut diag = BriDiag::default();
-    match brightness_query_ioctl(&mut diag) {
-        Some((_, ac, dc)) => Ok((ac as i32 - value as i32).abs() <= tolerance
-            || (dc as i32 - value as i32).abs() <= tolerance),
-        None => Ok(false),
+        );
+        if ok == 0 {
+            let err = GetLastError();
+            lcd_drop_cache();
+            return Err(err);
+        }
+        // Verify with tolerance: some drivers accept the IOCTL and
+        // ignore it, but others report a nearby supported level or
+        // lag a step behind while sliding. Exact-match readback
+        // produced intermittent false failures while brightness
+        // visibly moved. Within one supported step (or 6 points)
+        // counts as confirmed.
+        let step = supported
+            .windows(2)
+            .map(|w| (w[1] as i32 - w[0] as i32).abs())
+            .max()
+            .unwrap_or(0);
+        let tolerance = step.max(6);
+        let mut out = [0u8; 3];
+        let mut returned = 0u32;
+        let ok = DeviceIoControl(
+            dev,
+            IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS,
+            null_mut(),
+            0,
+            out.as_mut_ptr() as *mut c_void,
+            3,
+            &mut returned,
+            null_mut(),
+        );
+        if ok == 0 {
+            lcd_drop_cache();
+            return Ok(false);
+        }
+        Ok((out[1] as i32 - value as i32).abs() <= tolerance
+            || (out[2] as i32 - value as i32).abs() <= tolerance)
     }
 }
 
@@ -2051,6 +2121,29 @@ struct State {
     brightness: f32,
     volume: f32,
     muted: bool,
+    // Interpolated display levels: slab fill lerps toward the real
+    // level each 16ms frame so tiny jittery deltas read as smooth
+    // motion. Hero percent always shows the real level.
+    display_brightness: f32,
+    display_volume: f32,
+    // Frame coalescing + timing trace (stutter diagnosis).
+    last_paint_ms: u64,
+    frame_pending: bool,
+    paint_frames: u64,
+    paint_total_us: u64,
+    paint_max_us: u64,
+    coalesced_frames: u64,
+    last_clip_ms: u64,
+    last_trace_slide_ms: u64,
+    // Cached GDI fonts + DIB: creating 8 fonts and a DIB section
+    // per paint was per-frame allocation at finger speed.
+    font_cache: [*mut c_void; 8],
+    font_dpi: u32,
+    mem_dc: *mut c_void,
+    dib: *mut c_void,
+    dib_bits: *mut c_void,
+    dib_w: u32,
+    dib_h: u32,
     // Last percent actually sent to each API; slide events fire far
     // faster than levels change, so identical percents are skipped.
     sent_brightness_pct: i32,
@@ -2191,6 +2284,55 @@ fn clip_to_saved() -> (bool, RECT) {
     (ok, actual)
 }
 
+/// Frame coalescing: contacts arrive far faster than 60fps and
+/// each one used to invalidate the whole overlay (full raster +
+/// text). Now at most one paint per 16ms; extra contacts coalesce
+/// into the next frame and are counted for the gesture trace.
+fn request_frame() {
+    let st = state();
+    if st.overlay.is_null() {
+        return;
+    }
+    let now = unsafe { GetTickCount64() };
+    let since = now.saturating_sub(st.last_paint_ms);
+    if since >= 16 {
+        st.last_paint_ms = now;
+        let moving = step_display_levels();
+        unsafe { InvalidateRect(st.overlay, null(), 1) };
+        if moving && !st.frame_pending {
+            st.frame_pending = true;
+            unsafe { SetTimer(st.overlay, 3, 16, null_mut()) };
+        }
+    } else {
+        st.coalesced_frames += 1;
+        if !st.frame_pending {
+            st.frame_pending = true;
+            unsafe { SetTimer(st.overlay, 3, (16 - since) as u32, null_mut()) };
+        }
+    }
+}
+
+/// One interpolation step toward the real levels. Returns true
+/// while still moving. 0.35/frame at 60fps settles in ~100ms:
+/// smooths tiny jittery deltas without lagging a fast slide.
+fn step_display_levels() -> bool {
+    let st = state();
+    let mut moving = false;
+    for (display, target) in [
+        (&mut st.display_brightness, st.brightness),
+        (&mut st.display_volume, st.volume),
+    ] {
+        let diff = target - *display;
+        if diff.abs() > 0.001 {
+            *display += diff * 0.35;
+            moving = true;
+        } else {
+            *display = target;
+        }
+    }
+    moving
+}
+
 fn apply(effect: Effect) {
     let st = state();
     match effect {
@@ -2227,6 +2369,14 @@ fn apply(effect: Effect) {
             st.muted = probe.muted.unwrap_or(false);
             st.sent_brightness_pct = (st.brightness * 100.0).round() as i32;
             st.sent_volume_pct = (st.volume * 100.0).round() as i32;
+            st.display_brightness = st.brightness;
+            st.display_volume = st.volume;
+            st.paint_frames = 0;
+            st.paint_total_us = 0;
+            st.paint_max_us = 0;
+            st.coalesced_frames = 0;
+            st.frame_pending = false;
+            st.last_paint_ms = 0;
             if !st.overlay.is_null() {
                 resize_overlay();
                 ShowWindow(st.overlay, SW_SHOWNOACTIVATE);
@@ -2242,6 +2392,19 @@ fn apply(effect: Effect) {
                 WHEEL_SWALLOWED.load(SeqCst),
                 MOVE_SWALLOWED.load(SeqCst)
             ));
+            trace_line(format!(
+                "frames painted={} coalesced={} paint_avg_us={} paint_max_us={}",
+                st.paint_frames,
+                st.coalesced_frames,
+                st.paint_total_us.checked_div(st.paint_frames).unwrap_or(0),
+                st.paint_max_us
+            ));
+            if !st.overlay.is_null() {
+                KillTimer(st.overlay, 3);
+            }
+            st.frame_pending = false;
+            st.display_brightness = st.brightness;
+            st.display_volume = st.volume;
             save_gesture_trace();
             st.active_edge = None;
             if !st.overlay.is_null() {
@@ -2293,10 +2456,8 @@ fn apply(effect: Effect) {
             unsafe {
                 // Freeze cursor while sliding; clicks are swallowed by hook.
                 SetCursorPos(st.saved_cursor.x, st.saved_cursor.y);
-                if !st.overlay.is_null() {
-                    InvalidateRect(st.overlay, null(), 1);
-                }
             }
+            request_frame();
         }
     }
 }
@@ -2680,7 +2841,13 @@ fn handle_report(report: &mut [u8], size_hid: usize, count: usize) {
                 ));
                 unsafe { SetCursorPos(st.saved_cursor.x, st.saved_cursor.y) };
             }
-            clip_to_saved();
+            // Clip re-assert at most every 250ms, not per contact:
+            // ClipCursor+GetClipCursor syscalls at finger speed
+            // were frame cost. Drift check above stays per contact.
+            if contact.at_ms.saturating_sub(st.last_clip_ms) >= 250 {
+                st.last_clip_ms = contact.at_ms;
+                clip_to_saved();
+            }
         }
         let before = st.machine.slide.map(|s| (s.edge, s.contact_id));
         let levels = (st.brightness, st.volume);
@@ -2700,12 +2867,18 @@ fn handle_report(report: &mut [u8], size_hid: usize, count: usize) {
                 }
                 _ => ("ignore", None, None, 0.0),
             };
-            trace_line(format!(
-                "{kind} id={id} tip={tip:?} x={:.3} y={:.3} edge={edge:?} delta={delta:+.3} level={level:?} reanchors={}",
-                contact.x,
-                contact.y,
-                st.machine.slide.map(|s| s.reanchors).unwrap_or(0)
-            ));
+            // Slide trace at most every 50ms: formatting a line per
+            // contact allocates at finger speed. Grab/switch/lift
+            // always trace.
+            if kind != "slide" || contact.at_ms.saturating_sub(st.last_trace_slide_ms) >= 50 {
+                st.last_trace_slide_ms = contact.at_ms;
+                trace_line(format!(
+                    "{kind} id={id} tip={tip:?} x={:.3} y={:.3} edge={edge:?} delta={delta:+.3} level={level:?} reanchors={}",
+                    contact.x,
+                    contact.y,
+                    st.machine.slide.map(|s| s.reanchors).unwrap_or(0)
+                ));
+            }
         }
         apply(effect);
     }
@@ -2739,6 +2912,21 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
             InvalidateRect(h, null(), 1);
         } else {
             KillTimer(h, 2);
+        }
+        return 0;
+    }
+    if m == WM_TIMER && w == 3 {
+        // Frame tick: interpolation step + coalesced repaint.
+        let st = state();
+        st.frame_pending = false;
+        let moving = step_display_levels();
+        st.last_paint_ms = GetTickCount64();
+        InvalidateRect(h, null(), 1);
+        if moving && st.machine.armed {
+            st.frame_pending = true;
+            SetTimer(h, 3, 16, null_mut());
+        } else {
+            KillTimer(h, 3);
         }
         return 0;
     }
@@ -2779,7 +2967,12 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
             rgbReserved: [0; 32],
         };
         let hdc = BeginPaint(h, &mut ps);
-        sample_stats(false);
+        // No stats sampling in paint: the WLAN query can stall a
+        // frame. Timer 2 samples once a second while armed.
+        let mut paint_start = 0i64;
+        let mut paint_freq = 0i64;
+        QueryPerformanceCounter(&mut paint_start);
+        QueryPerformanceFrequency(&mut paint_freq);
         let st = state();
         let dpi = {
             let d = GetDpiForWindow(h);
@@ -2802,8 +2995,8 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
         const RED_TEXT: u32 = 0x0061_69FF; // #FF6961
 
         let ostate = nopilot::overlay::OverlayState {
-            brightness: st.brightness,
-            volume: st.volume,
+            brightness: st.display_brightness,
+            volume: st.display_volume,
             active: st.active_edge,
             muted: st.muted,
             cpu_pct: st.stats.cpu_pct,
@@ -2813,30 +3006,33 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
         };
         let (pw, ph, pixels) = nopilot::overlay::render(&ostate, scale_f);
 
-        // Memory DC + top-down 32bpp DIB, freed after the blit.
-        let mem = CreateCompatibleDC(hdc);
-        let mut bmi = [0u8; 40];
-        bmi[0..4].copy_from_slice(&40u32.to_le_bytes());
-        bmi[4..8].copy_from_slice(&(pw as i32).to_le_bytes());
-        bmi[8..12].copy_from_slice(&(-(ph as i32)).to_le_bytes());
-        bmi[12..14].copy_from_slice(&1u16.to_le_bytes());
-        bmi[14..16].copy_from_slice(&32u16.to_le_bytes());
-        let mut bits: *mut c_void = null_mut();
-        let dib = CreateDIBSection(
-            mem,
-            bmi.as_ptr(),
-            0, // DIB_RGB_COLORS
-            &mut bits,
-            null_mut(),
-            0,
-        );
+        // Cached memory DC + top-down 32bpp DIB, recreated only on
+        // size/DPI change. Per-paint DIB allocation was frame cost.
+        if st.mem_dc.is_null() {
+            st.mem_dc = CreateCompatibleDC(hdc);
+        }
+        if st.dib.is_null() || st.dib_w != pw || st.dib_h != ph {
+            if !st.dib.is_null() {
+                DeleteObject(st.dib);
+                st.dib = null_mut();
+                st.dib_bits = null_mut();
+            }
+            let mut bmi = [0u8; 40];
+            bmi[0..4].copy_from_slice(&40u32.to_le_bytes());
+            bmi[4..8].copy_from_slice(&(pw as i32).to_le_bytes());
+            bmi[8..12].copy_from_slice(&(-(ph as i32)).to_le_bytes());
+            bmi[12..14].copy_from_slice(&1u16.to_le_bytes());
+            bmi[14..16].copy_from_slice(&32u16.to_le_bytes());
+            let mut bits: *mut c_void = null_mut();
+            st.dib = CreateDIBSection(st.mem_dc, bmi.as_ptr(), 0, &mut bits, null_mut(), 0);
+            st.dib_bits = bits;
+            st.dib_w = pw;
+            st.dib_h = ph;
+        }
+        let mem = st.mem_dc;
+        let dib = st.dib;
+        let bits = st.dib_bits;
         if mem.is_null() || dib.is_null() || bits.is_null() {
-            if !dib.is_null() {
-                DeleteObject(dib);
-            }
-            if !mem.is_null() {
-                DeleteDC(mem);
-            }
             EndPaint(h, &ps);
             return 0;
         }
@@ -2866,14 +3062,28 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                 wide(face).as_ptr(),
             )
         };
-        let font_hero = mkfont(48, 600, "Segoe UI Semibold");
-        let font_idle = mkfont(28, 600, "Segoe UI Semibold");
-        let font_name = mkfont(13, 400, "Segoe UI");
-        let font_ring = mkfont(13, 600, "Segoe UI Semibold");
-        let font_caption = mkfont(11, 400, "Segoe UI");
-        let font_wifi = mkfont(12, 400, "Segoe UI");
-        let font_icon = mkfont(20, 400, "Segoe MDL2 Assets");
-        let font_wifi_icon = mkfont(14, 400, "Segoe MDL2 Assets");
+        // Cached fonts, recreated only on DPI change.
+        if st.font_dpi != dpi {
+            for font in st.font_cache.iter_mut() {
+                if !font.is_null() {
+                    DeleteObject(*font);
+                    *font = null_mut();
+                }
+            }
+            st.font_cache = [
+                mkfont(48, 600, "Segoe UI Semibold"),
+                mkfont(28, 600, "Segoe UI Semibold"),
+                mkfont(13, 400, "Segoe UI"),
+                mkfont(13, 600, "Segoe UI Semibold"),
+                mkfont(11, 400, "Segoe UI"),
+                mkfont(12, 400, "Segoe UI"),
+                mkfont(20, 400, "Segoe MDL2 Assets"),
+                mkfont(14, 400, "Segoe MDL2 Assets"),
+            ];
+            st.font_dpi = dpi;
+        }
+        let [font_hero, font_idle, font_name, font_ring, font_caption, font_wifi, font_icon, font_wifi_icon] =
+            st.font_cache;
 
         // Centered text with its baseline at `baseline` (96-DPI px).
         // DT_SINGLELINE|DT_CENTER|DT_NOPREFIX|DT_END_ELLIPSIS.
@@ -3019,14 +3229,14 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
             (
                 24,
                 "\u{E706}",
-                st.brightness,
+                st.display_brightness,
                 AMBER_TOP,
                 st.active_edge != Some(Edge::Volume),
             ),
             (
                 236,
                 vol_glyph,
-                st.volume,
+                st.display_volume,
                 BLUE_TOP,
                 st.active_edge != Some(Edge::Brightness) && !st.muted,
             ),
@@ -3058,19 +3268,13 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
 
         BitBlt(hdc, 0, 0, pw as i32, ph as i32, mem, 0, 0, 0x00CC_0020); // SRCCOPY
         SelectObject(mem, old_bmp);
-        DeleteObject(dib);
-        DeleteDC(mem);
-        for font in [
-            font_hero,
-            font_idle,
-            font_name,
-            font_ring,
-            font_caption,
-            font_wifi,
-            font_icon,
-            font_wifi_icon,
-        ] {
-            DeleteObject(font);
+        let mut paint_end = 0i64;
+        QueryPerformanceCounter(&mut paint_end);
+        if paint_freq > 0 {
+            let us = ((paint_end - paint_start).max(0) as u64 * 1_000_000) / paint_freq as u64;
+            st.paint_frames += 1;
+            st.paint_total_us += us;
+            st.paint_max_us = st.paint_max_us.max(us);
         }
         EndPaint(h, &ps);
         return 0;
@@ -3478,6 +3682,23 @@ pub fn run(probe: bool) -> i32 {
             sent_volume_pct: -1,
             active_edge: None,
             muted: false,
+            display_brightness: 0.5,
+            display_volume: 0.5,
+            last_paint_ms: 0,
+            frame_pending: false,
+            paint_frames: 0,
+            paint_total_us: 0,
+            paint_max_us: 0,
+            coalesced_frames: 0,
+            last_clip_ms: 0,
+            last_trace_slide_ms: 0,
+            font_cache: [null_mut(); 8],
+            font_dpi: 0,
+            mem_dc: null_mut(),
+            dib: null_mut(),
+            dib_bits: null_mut(),
+            dib_w: 0,
+            dib_h: 0,
             stats: Stats::default(),
             stats_at_ms: 0,
             cpu_prev: None,
