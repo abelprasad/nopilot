@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NoPilot — Put the Copilot key to work</title>
+<meta name="description" content="Hold the Copilot key. Your touchpad edges become brightness and volume sliders. A tiny native Windows toolbox in Rust, 2.4 MB RAM.">
+<link rel="icon" href="assets/logo.png">
+<style>
+  :root{
+    --bg:#0b0b0f; --panel:#1c1c1e; --panel2:#232326; --line:#38383a;
+    --text:#f5f5f7; --muted:#98989d; --amber:#ff9f0a; --orange:#ff7a0a;
+    --blue:#0a84ff; --cyan:#40c8e0; --purple:#bf5af2; --green:#30d158;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{background:var(--bg);color:var(--text);
+    font-family:-apple-system,"Segoe UI Variable Text","Segoe UI",Helvetica,Arial,sans-serif;
+    -webkit-font-smoothing:antialiased;line-height:1.5;overflow-x:hidden}
+  .glow{position:fixed;inset:0;pointer-events:none;z-index:0;
+    background:
+      radial-gradient(700px 420px at 12% -5%, rgba(255,122,10,.28), transparent 65%),
+      radial-gradient(700px 420px at 88% -5%, rgba(10,132,255,.25), transparent 65%),
+      radial-gradient(600px 500px at 50% 115%, rgba(191,90,242,.16), transparent 65%)}
+  main{position:relative;z-index:1;max-width:1040px;margin:0 auto;padding:0 24px 96px}
+  nav{display:flex;align-items:center;gap:12px;padding:22px 0}
+  nav img{width:36px;height:36px;border-radius:9px}
+  nav b{font-size:19px;letter-spacing:-.02em}
+  nav .sp{flex:1}
+  nav a{color:var(--muted);text-decoration:none;font-size:15px;margin-left:22px}
+  nav a:hover{color:var(--text)}
+  .hero{text-align:center;padding:72px 0 40px}
+  .hero img.logo{width:128px;height:128px;border-radius:28px;
+    box-shadow:0 24px 60px rgba(255,122,10,.25),0 8px 24px rgba(0,0,0,.5)}
+  h1{font-size:clamp(44px,7vw,76px);line-height:1.04;letter-spacing:-.03em;
+    font-weight:700;margin:34px 0 18px}
+  h1 .grad{background:linear-gradient(92deg,#ffb938,#ff7a0a 45%,#0a84ff);
+    -webkit-background-clip:text;background-clip:text;color:transparent}
+  .sub{font-size:clamp(18px,2.6vw,23px);color:var(--muted);max-width:640px;margin:0 auto}
+  .cta{display:flex;gap:14px;justify-content:center;flex-wrap:wrap;margin:38px 0 14px}
+  .btn{display:inline-block;padding:15px 30px;border-radius:980px;font-size:17px;
+    font-weight:600;text-decoration:none;transition:transform .15s ease}
+  .btn:hover{transform:scale(1.03)}
+  .btn.primary{color:#1c1c1e;background:linear-gradient(180deg,#ffb938,#ff7a0a);
+    box-shadow:0 10px 30px rgba(255,122,10,.35)}
+  .btn.ghost{color:var(--text);background:rgba(255,255,255,.08);
+    border:1px solid rgba(255,255,255,.14)}
+  .fine{color:var(--muted);font-size:14px}
+  .shot{display:flex;justify-content:center;gap:22px;flex-wrap:wrap;margin:52px 0 8px}
+  .shot figure{background:var(--panel);border:1px solid var(--line);
+    border-radius:24px;padding:18px;box-shadow:0 30px 70px rgba(0,0,0,.55)}
+  .shot img{width:280px;max-width:78vw;display:block;border-radius:14px}
+  .shot figcaption{color:var(--muted);font-size:14px;text-align:center;padding-top:14px}
+  section{margin-top:96px}
+  h2{font-size:clamp(32px,4.6vw,46px);letter-spacing:-.025em;line-height:1.1;margin-bottom:14px}
+  .lede{color:var(--muted);font-size:19px;max-width:680px}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:18px;margin-top:36px}
+  .card{background:linear-gradient(180deg,var(--panel2),var(--panel));
+    border:1px solid var(--line);border-radius:22px;padding:28px}
+  .card .dot{width:44px;height:44px;border-radius:50%;margin-bottom:18px;
+    display:flex;align-items:center;justify-content:center;font-size:21px}
+  .card h3{font-size:20px;letter-spacing:-.01em;margin-bottom:8px}
+  .card p{color:var(--muted);font-size:16px}
+  .steps{counter-reset:step;margin-top:36px;display:grid;gap:14px}
+  .step{display:flex;gap:18px;align-items:flex-start;background:var(--panel);
+    border:1px solid var(--line);border-radius:18px;padding:22px 24px}
+  .step::before{counter-increment:step;content:counter(step);flex:none;
+    width:34px;height:34px;border-radius:50%;display:flex;align-items:center;
+    justify-content:center;font-weight:700;color:#1c1c1e;
+    background:linear-gradient(180deg,#ffb938,#ff7a0a)}
+  .step p{color:var(--muted)} .step b{color:var(--text)}
+  code{font-family:"Cascadia Code",Consolas,monospace;background:rgba(255,255,255,.09);
+    padding:2px 8px;border-radius:7px;font-size:.92em;color:var(--text)}
+  .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));
+    gap:18px;margin-top:36px;text-align:center}
+  .stat b{display:block;font-size:40px;letter-spacing:-.02em}
+  .stat span{color:var(--muted);font-size:15px}
+  footer{margin-top:110px;padding-top:28px;border-top:1px solid var(--line);
+    color:var(--muted);font-size:14px;display:flex;gap:18px;flex-wrap:wrap}
+  footer a{color:var(--muted)}
+  .ring{width:44px;height:44px;border-radius:50%;
+    -webkit-mask:radial-gradient(farthest-side,transparent calc(100% - 6px),#000 calc(100% - 5px));
+            mask:radial-gradient(farthest-side,transparent calc(100% - 6px),#000 calc(100% - 5px))}
+</style>
+</head>
+<body>
+<div class="glow"></div>
+<main>
+  <nav>
+    <img src="assets/logo.png" alt="NoPilot logo">
+    <b>NoPilot</b>
+    <div class="sp"></div>
+    <a href="#features">Features</a>
+    <a href="#install">Install</a>
+    <a href="https://github.com/abelprasad/nopilot">GitHub</a>
+  </nav>
+
+  <header class="hero">
+    <img class="logo" src="assets/logo.png" alt="NoPilot wrench and screwdriver logo">
+    <h1>Put the Copilot key<br><span class="grad">to work.</span></h1>
+    <p class="sub">Hold the Copilot key and your touchpad edges become sliders:
+      left edge brightness, right edge volume. Release, and it is a normal
+      trackpad again. The Copilot app never opens.</p>
+    <div class="cta">
+      <a class="btn primary" href="https://github.com/abelprasad/nopilot/releases/latest">Download for Windows</a>
+      <a class="btn ghost" href="https://github.com/abelprasad/nopilot">View source</a>
+    </div>
+    <p class="fine">Free and open source · Windows 11 · Precision TouchPad · 2.4 MB RAM</p>
+
+    <div class="shot">
+      <figure>
+        <img src="assets/overlay-brightness.png" alt="NoPilot overlay while sliding brightness: orange slab, hero number, CPU Memory Battery rings">
+        <figcaption>Left edge: brightness, in orange.</figcaption>
+      </figure>
+      <figure>
+        <img src="assets/overlay-volume.png" alt="NoPilot overlay while sliding volume: blue slab, hero number, stats rings">
+        <figcaption>Right edge: volume, in blue.</figcaption>
+      </figure>
+    </div>
+  </header>
+
+  <section id="features">
+    <h2>The flyout is a picture<br>of your touchpad.</h2>
+    <p class="lede">Slabs sit where your fingers are. Fill rises with your
+      finger. One hero number, stats in rings, nothing to read twice.</p>
+    <div class="grid">
+      <div class="card">
+        <div class="dot" style="background:linear-gradient(180deg,#ffb938,#ff7a0a)">☀</div>
+        <h3>Relative, continuous</h3>
+        <p>Position means nothing, travel means everything. Slide to the
+          bottom, lift, regrab at the top, keep going. No restart, no jump,
+          both directions, either edge, switch sides mid-slide.</p>
+      </div>
+      <div class="card">
+        <div class="ring" style="background:conic-gradient(#bf5af2 0 23%,#3d2848 23% 100%)"></div>
+        <h3>Stats at a glance</h3>
+        <p>CPU, memory, and battery in gradient rings, WiFi beside them.
+          Sampled only while the overlay is visible. Idle cost is a
+          message loop and two hooks.</p>
+      </div>
+      <div class="card">
+        <div class="dot" style="background:linear-gradient(180deg,#64c2ff,#0a84ff)">♪</div>
+        <h3>Cursor stays put</h3>
+        <p>While the key is held the cursor is frozen and clicks and scroll
+          are swallowed. Nothing fires while disarmed. Ever. That is the
+          whole safety model.</p>
+      </div>
+      <div class="card">
+        <div class="dot" style="background:linear-gradient(180deg,#6be58a,#30d158)">↻</div>
+        <h3>Updates itself, verified</h3>
+        <p>Manual check from the tray, SHA-256 verified against the release,
+          previous version kept for one-click rollback. No background
+          polling, no telemetry.</p>
+      </div>
+      <div class="card">
+        <div class="dot" style="background:linear-gradient(180deg,#70e0f0,#40c8e0)">⌕</div>
+        <h3>Findable</h3>
+        <p>Proper Start Menu app entry with icon: press Start, type NoPilot.
+          Autostart at login, self-healing shortcut after every update.</p>
+      </div>
+      <div class="card">
+        <div class="dot" style="background:linear-gradient(180deg,#da8fff,#bf5af2)">⚙</div>
+        <h3>Tiny native Rust</h3>
+        <p>Zero dependencies, raw Win32, software-rasterized overlay.
+          No Electron, no webview, no runtime. About 2.4 MB RAM and
+          0% CPU at idle on the machine it was built for.</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="install">
+    <h2>Installed in a minute.</h2>
+    <div class="steps">
+      <div class="step"><p><b>Download</b> <code>nopilot.exe</code> from the
+        <a href="https://github.com/abelprasad/nopilot/releases/latest" style="color:var(--amber)">latest release</a>.</p></div>
+      <div class="step"><p><b>Run</b> <code>.\nopilot.exe install</code> in PowerShell.
+        It copies itself to <code>%LOCALAPPDATA%\NoPilot</code>, adds Start Menu
+        and Desktop shortcuts, enables autostart, and lands in the tray.
+        No admin, no installer framework.</p></div>
+      <div class="step"><p><b>Hold the Copilot key</b> and slide a finger along
+        the left or right edge of the pad. That is the whole manual.</p></div>
+    </div>
+    <p class="fine" style="margin-top:18px">The exe is unsigned, so SmartScreen
+      may warn on first run: More info, then Run anyway. No Copilot key?
+      Set <code>arm_key = caps</code> in the config and hold Caps Lock instead.</p>
+  </section>
+
+  <section>
+    <h2>Small on purpose.</h2>
+    <div class="stats">
+      <div class="stat"><b style="color:var(--amber)">2.4 MB</b><span>RAM at idle</span></div>
+      <div class="stat"><b style="color:var(--blue)">0%</b><span>CPU at idle</span></div>
+      <div class="stat"><b style="color:var(--purple)">0</b><span>dependencies</span></div>
+      <div class="stat"><b style="color:var(--green)">60 fps</b><span>coalesced overlay</span></div>
+    </div>
+  </section>
+
+  <footer>
+    <span>NoPilot is a personal toolbox, built in the open.</span>
+    <a href="https://github.com/abelprasad/nopilot">GitHub</a>
+    <a href="https://github.com/abelprasad/nopilot/releases">Releases</a>
+    <a href="https://github.com/abelprasad/nopilot/blob/main/CHANGELOG.md">Changelog</a>
+    <span>Not affiliated with Microsoft.</span>
+  </footer>
+</main>
+</body>
+</html>
