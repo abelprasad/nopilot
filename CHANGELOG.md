@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.7
+
+- Cursor freeze and scroll swallow fixed at the hook layer: the
+  low-level keyboard/mouse hooks now run on a dedicated thread
+  with its own message loop, touching only atomics. On the UI
+  thread, COM/WMI/WLAN stalls during a slide could trip the
+  LowLevelHooksTimeout watchdog and Windows silently removed
+  the hooks, so the cursor moved and the page scrolled while
+  armed. The process is now per-monitor DPI aware so ClipCursor
+  coordinates are real pixels at 125/150% scaling, the clip is
+  verified with GetClipCursor and re-asserted on every contact
+  and once a second while armed, and the gesture trace records
+  arm clip rect, cursor drift, and wheel/move swallow counts.
+
 ## 0.2.6
 
 - Screenshot keys work while armed: PrintScreen and Win+Shift+S
