@@ -1,0 +1,24 @@
+[package]
+name = "nopilot"
+version = "0.1.0"
+edition = "2021"
+description = "Put the Copilot key to work. A tiny native Windows toolbox in Rust."
+license = "MIT"
+repository = "https://github.com/abelprasad/nopilot"
+
+# Zero dependencies on purpose: raw Win32 FFI only.
+# No async runtime, no webview, no framework. Idle cost is a message loop.
+[dependencies]
+
+[features]
+default = []
+# Roadmap modules, off by default, not compiled into the default binary.
+stats = []
+share = []
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
