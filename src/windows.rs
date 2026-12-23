@@ -345,6 +345,24 @@ extern "system" {
         iid: *const [u8; 16],
         out: *mut *mut c_void,
     ) -> i32;
+    fn CoTaskMemFree(p: *mut c_void);
+    fn CoSetProxyBlanket(
+        proxy: *mut c_void,
+        authn_svc: u32,
+        authz_svc: u32,
+        server_principal: *mut u16,
+        authn_level: u32,
+        imp_level: u32,
+        auth_info: *mut c_void,
+        capabilities: u32,
+    ) -> i32;
+}
+
+#[link(name = "oleaut32")]
+extern "system" {
+    fn SysAllocString(s: *const u16) -> *mut u16;
+    fn SysFreeString(s: *mut u16);
+    fn VariantClear(v: *mut Variant) -> i32;
 }
 
 #[link(name = "advapi32")]
@@ -390,13 +408,46 @@ fn guid(d1: u32, d2: u16, d3: u16, d4: [u8; 8]) -> [u8; 16] {
 }
 
 // ---------- volume: IAudioEndpointVolume, manual COM vtable ----------
+//
+// The Windows volume slider controls the eMultimedia default render
+// endpoint. eConsole can point at a different device (headset vs
+// speakers), which makes SetMasterVolumeLevelScalar "succeed" on a
+// device nobody hears. Always use eMultimedia here; probe prints both
+// roles so a divergence is visible instead of silent.
+
+const E_RENDER: u32 = 0;
+const E_CONSOLE: u32 = 0;
+const E_MULTIMEDIA: u32 = 1;
 
 unsafe fn com_call(obj: *mut c_void, index: usize) -> *mut c_void {
     let vtbl = *(obj as *const *const *mut c_void);
     *vtbl.add(index)
 }
 
-unsafe fn endpoint_volume() -> *mut c_void {
+unsafe fn release(obj: *mut c_void) {
+    if !obj.is_null() {
+        type Release = unsafe extern "system" fn(*mut c_void) -> u32;
+        let f: Release = std::mem::transmute(com_call(obj, 2));
+        f(obj);
+    }
+}
+
+/// One COM step's HRESULT, kept so probe can name the failing step
+/// instead of the overlay moving while nothing changes.
+#[derive(Default)]
+struct VolDiag {
+    role: u32,
+    hr_create: i32,
+    hr_default: i32,
+    hr_activate: i32,
+    hr_get: i32,
+    hr_mute: i32,
+    level: Option<f32>,
+    muted: Option<bool>,
+    device_id: String,
+}
+
+unsafe fn endpoint_volume(role: u32, diag: &mut VolDiag) -> *mut c_void {
     // CLSID_MMDeviceEnumerator / IID_IMMDeviceEnumerator
     let clsid = guid(
         0xBCDE0395,
@@ -416,18 +467,33 @@ unsafe fn endpoint_volume() -> *mut c_void {
         0x4546,
         [0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A],
     );
+    diag.role = role;
     let mut enumerator: *mut c_void = null_mut();
-    if CoCreateInstance(&clsid, null_mut(), 1, &iid_enum, &mut enumerator) < 0 {
+    diag.hr_create = CoCreateInstance(&clsid, null_mut(), 1, &iid_enum, &mut enumerator);
+    if diag.hr_create < 0 {
         return null_mut();
     }
-    // IMMDeviceEnumerator::GetDefaultAudioEndpoint(render=0, console=0, &device) vtable 4
+    // IMMDeviceEnumerator::GetDefaultAudioEndpoint(render, role, &device) vtable 4
     type GetDefault = unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> i32;
     let f: GetDefault = std::mem::transmute(com_call(enumerator, 4));
     let mut device: *mut c_void = null_mut();
-    let hr = f(enumerator, 0, 0, &mut device);
+    diag.hr_default = f(enumerator, E_RENDER, role, &mut device);
     release(enumerator);
-    if hr < 0 {
+    if diag.hr_default < 0 {
         return null_mut();
+    }
+    // IMMDevice::GetId(&LPWSTR) vtable 5 (Activate 3, OpenPropertyStore 4,
+    // GetId 5, GetState 6), for probe diagnostics.
+    type GetId = unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> i32;
+    let f: GetId = std::mem::transmute(com_call(device, 5));
+    let mut id: *mut u16 = null_mut();
+    if f(device, &mut id) >= 0 && !id.is_null() {
+        let mut len = 0usize;
+        while *id.add(len) != 0 && len < 512 {
+            len += 1;
+        }
+        diag.device_id = String::from_utf16_lossy(std::slice::from_raw_parts(id, len));
+        CoTaskMemFree(id as *mut c_void);
     }
     // IMMDevice::Activate(iid, clsctx, params, &obj) vtable 3
     type Activate = unsafe extern "system" fn(
@@ -439,78 +505,292 @@ unsafe fn endpoint_volume() -> *mut c_void {
     ) -> i32;
     let f: Activate = std::mem::transmute(com_call(device, 3));
     let mut vol: *mut c_void = null_mut();
-    let hr = f(device, &iid_vol, 1, null_mut(), &mut vol);
+    diag.hr_activate = f(device, &iid_vol, 1, null_mut(), &mut vol);
     release(device);
-    if hr < 0 {
+    if diag.hr_activate < 0 {
         return null_mut();
     }
     vol
 }
 
-unsafe fn release(obj: *mut c_void) {
-    if !obj.is_null() {
-        type Release = unsafe extern "system" fn(*mut c_void) -> u32;
-        let f: Release = std::mem::transmute(com_call(obj, 2));
-        f(obj);
-    }
-}
-
-fn volume_get() -> Option<f32> {
+fn volume_probe(role: u32) -> VolDiag {
+    let mut diag = VolDiag::default();
     unsafe {
-        let vol = endpoint_volume();
+        let vol = endpoint_volume(role, &mut diag);
         if vol.is_null() {
-            return None;
+            return diag;
         }
-        // GetMasterVolumeLevelScalar vtable 9
+        // GetMasterVolumeLevelScalar vtable 9, GetMute vtable 15
         type Get = unsafe extern "system" fn(*mut c_void, *mut f32) -> i32;
         let f: Get = std::mem::transmute(com_call(vol, 9));
         let mut v = 0f32;
-        let hr = f(vol, &mut v);
+        diag.hr_get = f(vol, &mut v);
+        if diag.hr_get >= 0 {
+            diag.level = Some(v);
+        }
+        type GetMute = unsafe extern "system" fn(*mut c_void, *mut i32) -> i32;
+        let f: GetMute = std::mem::transmute(com_call(vol, 15));
+        let mut muted = 0i32;
+        diag.hr_mute = f(vol, &mut muted);
+        if diag.hr_mute >= 0 {
+            diag.muted = Some(muted != 0);
+        }
         release(vol);
-        (hr >= 0).then_some(v)
     }
+    diag
 }
 
-fn volume_set(level: f32) {
+fn volume_get() -> Option<f32> {
+    volume_probe(E_MULTIMEDIA).level
+}
+
+/// Set master volume on the eMultimedia endpoint, verified by readback.
+/// Some drivers accept SetMasterVolumeLevelScalar and ignore it; when the
+/// readback does not move, fall back to VolumeStepUp/Down, which drives
+/// the same hardware steps the Windows slider uses. Returns the HRESULT
+/// of the failing step so callers can surface it. Unmutes first: a slider
+/// that moves while muted looks broken.
+fn volume_set(level: f32) -> i32 {
+    let target = level.clamp(0.0, 1.0);
+    let mut diag = VolDiag::default();
     unsafe {
-        let vol = endpoint_volume();
+        let vol = endpoint_volume(E_MULTIMEDIA, &mut diag);
         if vol.is_null() {
-            return;
+            return [diag.hr_create, diag.hr_default, diag.hr_activate]
+                .into_iter()
+                .find(|&hr| hr < 0)
+                .unwrap_or(-1);
         }
+        // SetMute(false) vtable 14
+        type SetMute = unsafe extern "system" fn(*mut c_void, i32, *const c_void) -> i32;
+        let f: SetMute = std::mem::transmute(com_call(vol, 14));
+        f(vol, 0, null());
+        // GetVolumeStepInfo vtable 16: current step, total steps.
+        // Tolerance for readback: half a hardware step, at least 2%.
+        type StepInfo = unsafe extern "system" fn(*mut c_void, *mut u32, *mut u32) -> i32;
+        let f: StepInfo = std::mem::transmute(com_call(vol, 16));
+        let (mut step, mut step_count) = (0u32, 0u32);
+        let hr_info = f(vol, &mut step, &mut step_count);
+        let tolerance = if hr_info >= 0 && step_count > 1 {
+            (0.6 / (step_count - 1) as f32).max(0.02)
+        } else {
+            0.02
+        };
         // SetMasterVolumeLevelScalar vtable 7
         type Set = unsafe extern "system" fn(*mut c_void, f32, *const c_void) -> i32;
         let f: Set = std::mem::transmute(com_call(vol, 7));
-        f(vol, level.clamp(0.0, 1.0), null());
+        let hr = f(vol, target, null());
+        if hr < 0 {
+            release(vol);
+            return hr;
+        }
+        // GetMasterVolumeLevelScalar vtable 9, readback verify.
+        type Get = unsafe extern "system" fn(*mut c_void, *mut f32) -> i32;
+        let get: Get = std::mem::transmute(com_call(vol, 9));
+        let mut readback = -1f32;
+        let hr_get = get(vol, &mut readback);
+        if hr_get >= 0 && (readback - target).abs() <= tolerance {
+            release(vol);
+            return 0;
+        }
+        // Scalar set was ignored or landed far off: drive hardware steps.
+        if hr_info >= 0 && step_count > 1 {
+            let want_step = (target * (step_count - 1) as f32).round() as i32;
+            // VolumeStepUp vtable 17, VolumeStepDown vtable 18
+            type Step = unsafe extern "system" fn(*mut c_void, *const c_void) -> i32;
+            let up: Step = std::mem::transmute(com_call(vol, 17));
+            let down: Step = std::mem::transmute(com_call(vol, 18));
+            let mut current = step as i32;
+            // Re-read step after the scalar attempt; it may have moved.
+            let (mut s2, mut c2) = (0u32, 0u32);
+            let f: StepInfo = std::mem::transmute(com_call(vol, 16));
+            if f(vol, &mut s2, &mut c2) >= 0 {
+                current = s2 as i32;
+            }
+            let mut guard = 0;
+            while current != want_step && guard < 256 {
+                let hr = if want_step > current {
+                    up(vol, null())
+                } else {
+                    down(vol, null())
+                };
+                if hr < 0 {
+                    release(vol);
+                    return hr;
+                }
+                current += if want_step > current { 1 } else { -1 };
+                guard += 1;
+            }
+            let mut readback = -1f32;
+            if get(vol, &mut readback) >= 0 && (readback - target).abs() <= tolerance {
+                release(vol);
+                return 0;
+            }
+        }
         release(vol);
+        // Set accepted but readback never moved: report E_FAIL so the
+        // overlay marks the edge instead of pretending it worked.
+        0x8000_4005u32 as i32
     }
 }
 
-// ---------- brightness: LCD IOCTL, no WMI ----------
+/// Probe: every active render endpoint with level/mute, so a default
+/// role pointing at an unexpected device is visible in one paste.
+fn probe_audio_endpoints() {
+    unsafe {
+        let clsid = guid(
+            0xBCDE0395,
+            0xE52F,
+            0x467C,
+            [0x8E, 0x3D, 0xC4, 0x57, 0x92, 0x91, 0x69, 0x2E],
+        );
+        let iid_enum = guid(
+            0xA95664D2,
+            0x9614,
+            0x4F35,
+            [0xA7, 0x4D, 0xDE, 0x8D, 0xB6, 0x36, 0x17, 0xE6],
+        );
+        let iid_vol = guid(
+            0x5CDF2C82,
+            0x841E,
+            0x4546,
+            [0x97, 0x22, 0x0C, 0xF7, 0x40, 0x78, 0x22, 0x9A],
+        );
+        let mut enumerator: *mut c_void = null_mut();
+        if CoCreateInstance(&clsid, null_mut(), 1, &iid_enum, &mut enumerator) < 0 {
+            println!("audio endpoints: enumerator create failed");
+            return;
+        }
+        // EnumAudioEndpoints vtable 3, DEVICE_STATE_ACTIVE = 1
+        type EnumEndpoints =
+            unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> i32;
+        let f: EnumEndpoints = std::mem::transmute(com_call(enumerator, 3));
+        let mut collection: *mut c_void = null_mut();
+        let hr = f(enumerator, E_RENDER, 1, &mut collection);
+        release(enumerator);
+        if hr < 0 {
+            println!("audio endpoints: EnumAudioEndpoints hr=0x{:08X}", hr as u32);
+            return;
+        }
+        // IMMDeviceCollection::GetCount vtable 3, GetItem vtable 4
+        type GetCount = unsafe extern "system" fn(*mut c_void, *mut u32) -> i32;
+        let f: GetCount = std::mem::transmute(com_call(collection, 3));
+        let mut count = 0u32;
+        f(collection, &mut count);
+        println!("audio endpoints: {count} active render");
+        type GetItem = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
+        let get_item: GetItem = std::mem::transmute(com_call(collection, 4));
+        for i in 0..count {
+            let mut device: *mut c_void = null_mut();
+            if get_item(collection, i, &mut device) < 0 {
+                continue;
+            }
+            // GetId vtable 5, GetState vtable 6, Activate vtable 3
+            type GetId = unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> i32;
+            let f: GetId = std::mem::transmute(com_call(device, 5));
+            let mut id: *mut u16 = null_mut();
+            let mut id_text = String::new();
+            if f(device, &mut id) >= 0 && !id.is_null() {
+                let mut len = 0usize;
+                while *id.add(len) != 0 && len < 512 {
+                    len += 1;
+                }
+                id_text = String::from_utf16_lossy(std::slice::from_raw_parts(id, len));
+                CoTaskMemFree(id as *mut c_void);
+            }
+            type Activate = unsafe extern "system" fn(
+                *mut c_void,
+                *const [u8; 16],
+                u32,
+                *mut c_void,
+                *mut *mut c_void,
+            ) -> i32;
+            let f: Activate = std::mem::transmute(com_call(device, 3));
+            let mut vol: *mut c_void = null_mut();
+            let hr = f(device, &iid_vol, 1, null_mut(), &mut vol);
+            let mut level_text = format!("activate hr=0x{:08X}", hr as u32);
+            if hr >= 0 {
+                type Get = unsafe extern "system" fn(*mut c_void, *mut f32) -> i32;
+                let get: Get = std::mem::transmute(com_call(vol, 9));
+                let mut v = 0f32;
+                if get(vol, &mut v) >= 0 {
+                    level_text = format!("{:.0}%", v * 100.0);
+                }
+                type StepInfo = unsafe extern "system" fn(*mut c_void, *mut u32, *mut u32) -> i32;
+                let f: StepInfo = std::mem::transmute(com_call(vol, 16));
+                let (mut step, mut steps) = (0u32, 0u32);
+                if f(vol, &mut step, &mut steps) >= 0 {
+                    level_text += &format!(" step {step}/{steps}");
+                }
+                release(vol);
+            }
+            println!("  [{i}] {level_text} {id_text}");
+            release(device);
+        }
+        release(collection);
+    }
+}
+
+// ---------- brightness: LCD IOCTL first, WMI fallback ----------
+//
+// IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS is obsolete since Vista; Microsoft
+// says user-mode brightness goes through WMI WmiMonitorBrightnessMethods.
+// The IOCTL still works on many panels but fails silently on others, and
+// opening \\.\LCD with GENERIC_WRITE can be denied where a zero-access
+// open succeeds (the IOCTLs are FILE_ANY_ACCESS). So: try access modes
+// in order, verify by reading back, and fall back to WMI when the IOCTL
+// path errors or the readback does not move. Nothing fails silent:
+// probe prints every step, the overlay marks a failed edge with "!".
 
 const IOCTL_VIDEO_QUERY_SUPPORTED_BRIGHTNESS: u32 = 0x0023_0494;
 const IOCTL_VIDEO_QUERY_DISPLAY_BRIGHTNESS: u32 = 0x0023_0498;
 const IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS: u32 = 0x0023_049C;
+const GENERIC_READ: u32 = 0x8000_0000;
+const GENERIC_WRITE: u32 = 0x4000_0000;
 
-fn lcd() -> HANDLE {
-    unsafe {
-        CreateFileW(
-            wide(r"\\.\LCD").as_ptr(),
-            0x8000_0000 | 0x4000_0000, // GENERIC_READ | GENERIC_WRITE
-            0x1 | 0x2,                 // FILE_SHARE_READ | WRITE
-            null_mut(),
-            3, // OPEN_EXISTING
-            0,
-            null_mut(),
-        )
-    }
+#[derive(Default)]
+struct BriDiag {
+    access: u32,
+    open_error: u32,
+    supported: Vec<u8>,
+    query: Option<(u8, u8, u8)>, // policy, ac, dc
+    query_error: u32,
+    wmi_current: Option<u8>,
+    wmi_error: String,
 }
 
-fn brightness_supported() -> Vec<u8> {
-    unsafe {
-        let dev = lcd();
-        if dev as isize == -1 {
-            return Vec::new();
+/// Open \\.\LCD, trying access modes that different drivers accept.
+/// Returns (handle, access used, last error). Handle is -1 on failure.
+fn lcd() -> (HANDLE, u32, u32) {
+    let mut last_error = 0u32;
+    for access in [GENERIC_READ | GENERIC_WRITE, 0, GENERIC_READ] {
+        let dev = unsafe {
+            CreateFileW(
+                wide(r"\\.\LCD").as_ptr(),
+                access,
+                0x1 | 0x2, // FILE_SHARE_READ | WRITE
+                null_mut(),
+                3, // OPEN_EXISTING
+                0,
+                null_mut(),
+            )
+        };
+        if dev as isize != -1 {
+            return (dev, access, 0);
         }
+        last_error = unsafe { GetLastError() };
+    }
+    (-1isize as HANDLE, 0, last_error)
+}
+
+fn brightness_query_ioctl(diag: &mut BriDiag) -> Option<(u8, u8, u8)> {
+    let (dev, access, open_error) = lcd();
+    diag.access = access;
+    diag.open_error = open_error;
+    if dev as isize == -1 {
+        return None;
+    }
+    unsafe {
         let mut buf = [0u8; 256];
         let mut returned = 0u32;
         let ok = DeviceIoControl(
@@ -523,20 +803,8 @@ fn brightness_supported() -> Vec<u8> {
             &mut returned,
             null_mut(),
         );
-        CloseHandle(dev);
-        if ok == 0 {
-            Vec::new()
-        } else {
-            buf[..returned as usize].to_vec()
-        }
-    }
-}
-
-fn brightness_get() -> Option<f32> {
-    unsafe {
-        let dev = lcd();
-        if dev as isize == -1 {
-            return None;
+        if ok != 0 {
+            diag.supported = buf[..(returned as usize).min(buf.len())].to_vec();
         }
         // DISPLAY_BRIGHTNESS { policy, ac, dc }
         let mut out = [0u8; 3];
@@ -551,29 +819,43 @@ fn brightness_get() -> Option<f32> {
             &mut returned,
             null_mut(),
         );
+        if ok == 0 {
+            diag.query_error = GetLastError();
+        }
         CloseHandle(dev);
-        (ok != 0).then_some(out[1] as f32 / 100.0)
+        if ok != 0 {
+            diag.query = Some((out[0], out[1], out[2]));
+        }
+        diag.query
     }
 }
 
-fn brightness_set(level: f32) {
-    let supported = brightness_supported();
-    let want = (level.clamp(0.0, 1.0) * 100.0).round() as i32;
-    let value = if supported.is_empty() {
-        want as u8
+fn snap_supported(supported: &[u8], want_pct: i32) -> u8 {
+    if supported.is_empty() {
+        want_pct.clamp(0, 100) as u8
     } else {
         *supported
             .iter()
-            .min_by_key(|&&v| (v as i32 - want).abs())
+            .min_by_key(|&&v| (v as i32 - want_pct).abs())
             .unwrap()
-    };
-    unsafe {
-        let dev = lcd();
-        if dev as isize == -1 {
-            return;
-        }
-        let input = [3u8, value, value]; // DISPLAYPOLICY_BOTH
-        let mut returned = 0u32;
+    }
+}
+
+/// IOCTL set + readback verify. Ok(true) = level confirmed moved.
+fn brightness_set_ioctl(pct: i32) -> Result<bool, u32> {
+    let mut diag = BriDiag::default();
+    let _ = brightness_query_ioctl(&mut diag);
+    if diag.open_error != 0 {
+        return Err(diag.open_error);
+    }
+    let value = snap_supported(&diag.supported, pct);
+    let (dev, _, open_error) = lcd();
+    if dev as isize == -1 {
+        return Err(open_error);
+    }
+    let input = [3u8, value, value]; // DISPLAYPOLICY_BOTH
+    let mut returned = 0u32;
+    let ok = unsafe {
         DeviceIoControl(
             dev,
             IOCTL_VIDEO_SET_DISPLAY_BRIGHTNESS,
@@ -583,9 +865,463 @@ fn brightness_set(level: f32) {
             0,
             &mut returned,
             null_mut(),
-        );
-        CloseHandle(dev);
+        )
+    };
+    let err = if ok == 0 {
+        unsafe { GetLastError() }
+    } else {
+        0
+    };
+    unsafe { CloseHandle(dev) };
+    if ok == 0 {
+        return Err(err);
     }
+    // Verify: some drivers accept the IOCTL and ignore it.
+    let mut diag = BriDiag::default();
+    match brightness_query_ioctl(&mut diag) {
+        Some((_, ac, dc)) => Ok(ac == value || dc == value),
+        None => Ok(false),
+    }
+}
+
+// ----- WMI brightness (WmiMonitorBrightnessMethods.WmiSetBrightness) -----
+// Manual COM, cached services + instance path so a slide does not
+// reconnect per percent. Single UI thread only, like the rest of State.
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Variant {
+    vt: u16,
+    reserved: [u16; 3],
+    val: [u8; 16],
+}
+
+impl Variant {
+    fn ui4(v: u32) -> Self {
+        let mut var = Variant {
+            vt: 19, // VT_UI4
+            reserved: [0; 3],
+            val: [0; 16],
+        };
+        var.val[0..4].copy_from_slice(&v.to_le_bytes());
+        var
+    }
+    fn ui1(v: u8) -> Self {
+        let mut var = Variant {
+            vt: 17, // VT_UI1
+            reserved: [0; 3],
+            val: [0; 16],
+        };
+        var.val[0] = v;
+        var
+    }
+    fn as_u8(&self) -> Option<u8> {
+        match self.vt {
+            17 => Some(self.val[0]),
+            18 => Some(u16::from_le_bytes(self.val[0..2].try_into().ok()?) as u8),
+            19 => Some(u32::from_le_bytes(self.val[0..4].try_into().ok()?) as u8),
+            3 => Some(i32::from_le_bytes(self.val[0..4].try_into().ok()?) as u8),
+            _ => None,
+        }
+    }
+    fn as_bstr(&self) -> Option<String> {
+        if self.vt != 8 {
+            return None; // VT_BSTR
+        }
+        let ptr = usize::from_le_bytes(self.val[0..8].try_into().ok()?) as *const u16;
+        if ptr.is_null() {
+            return None;
+        }
+        unsafe {
+            let mut len = 0usize;
+            while *ptr.add(len) != 0 && len < 1024 {
+                len += 1;
+            }
+            Some(String::from_utf16_lossy(std::slice::from_raw_parts(
+                ptr, len,
+            )))
+        }
+    }
+}
+
+unsafe fn bstr(s: &str) -> *mut u16 {
+    SysAllocString(wide(s).as_ptr())
+}
+
+/// Connect ROOT\WMI once; cache services, method class, instance path
+/// in State. Err names the step and HRESULT for probe.
+fn wmi_connect() -> Result<*mut c_void, String> {
+    // Called from brightness_get() during State construction, before
+    // STATE exists; the cache lives in State, so defer until it does.
+    if unsafe { (*addr_of_mut!(STATE)).is_none() } {
+        return Err("state not ready".to_string());
+    }
+    let st = state();
+    if !st.wmi_services.is_null() {
+        return Ok(st.wmi_services);
+    }
+    unsafe {
+        // CLSID_WbemLocator / IID_IWbemLocator
+        let clsid = guid(
+            0x4590F811,
+            0x1D3A,
+            0x11D0,
+            [0x89, 0x1F, 0x00, 0xAA, 0x00, 0x4B, 0x2E, 0x24],
+        );
+        let iid = guid(
+            0xDC12A687,
+            0x737F,
+            0x11CF,
+            [0x88, 0x4D, 0x00, 0xAA, 0x00, 0x4B, 0x2E, 0x24],
+        );
+        let mut locator: *mut c_void = null_mut();
+        let hr = CoCreateInstance(&clsid, null_mut(), 1, &iid, &mut locator);
+        if hr < 0 {
+            return Err(format!("WbemLocator create hr=0x{:08X}", hr as u32));
+        }
+        // IWbemLocator::ConnectServer vtable 3
+        type Connect = unsafe extern "system" fn(
+            *mut c_void,
+            *mut u16,
+            *mut u16,
+            *mut u16,
+            *mut u16,
+            i32,
+            *mut u16,
+            *mut c_void,
+            *mut *mut c_void,
+        ) -> i32;
+        let f: Connect = std::mem::transmute(com_call(locator, 3));
+        let ns = bstr(r"ROOT\WMI");
+        let mut services: *mut c_void = null_mut();
+        let hr = f(
+            locator,
+            ns,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            &mut services,
+        );
+        SysFreeString(ns);
+        release(locator);
+        if hr < 0 {
+            return Err(format!("ConnectServer ROOT\\WMI hr=0x{:08X}", hr as u32));
+        }
+        // RPC_C_AUTHN_WINNT=10, AUTHZ_NONE=0, AUTHN_LEVEL_CALL=3,
+        // IMP_LEVEL_IMPERSONATE=3, EOAC_NONE=0
+        CoSetProxyBlanket(services, 10, 0, null_mut(), 3, 3, null_mut(), 0);
+        state().wmi_services = services;
+        Ok(services)
+    }
+}
+
+/// First instance of a WMI class via ExecQuery, or an error naming the step.
+fn wmi_first_instance(class: &str) -> Result<*mut c_void, String> {
+    let services = wmi_connect()?;
+    unsafe {
+        // IWbemServices::ExecQuery vtable 20
+        type ExecQuery = unsafe extern "system" fn(
+            *mut c_void,
+            *mut u16,
+            *mut u16,
+            i32,
+            *mut c_void,
+            *mut *mut c_void,
+        ) -> i32;
+        let f: ExecQuery = std::mem::transmute(com_call(services, 20));
+        let lang = bstr("WQL");
+        let query = bstr(&format!("SELECT * FROM {class}"));
+        let mut enumerator: *mut c_void = null_mut();
+        // WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY
+        let hr = f(services, lang, query, 0x30, null_mut(), &mut enumerator);
+        SysFreeString(lang);
+        SysFreeString(query);
+        if hr < 0 {
+            return Err(format!("ExecQuery {class} hr=0x{:08X}", hr as u32));
+        }
+        // IEnumWbemClassObject::Next vtable 4, WBEM_INFINITE timeout
+        type Next =
+            unsafe extern "system" fn(*mut c_void, i32, u32, *mut *mut c_void, *mut u32) -> i32;
+        let f: Next = std::mem::transmute(com_call(enumerator, 4));
+        let mut obj: *mut c_void = null_mut();
+        let mut returned = 0u32;
+        let hr = f(enumerator, -1, 1, &mut obj, &mut returned);
+        release(enumerator);
+        if hr < 0 || returned == 0 || obj.is_null() {
+            return Err(format!(
+                "no {class} instance (hr=0x{:08X}, returned={returned})",
+                hr as u32
+            ));
+        }
+        Ok(obj)
+    }
+}
+
+fn wmi_get_u8(obj: *mut c_void, property: &str) -> Option<u8> {
+    unsafe {
+        // IWbemClassObject::Get vtable 4
+        type Get = unsafe extern "system" fn(
+            *mut c_void,
+            *mut u16,
+            i32,
+            *mut Variant,
+            *mut i32,
+            *mut i32,
+        ) -> i32;
+        let f: Get = std::mem::transmute(com_call(obj, 4));
+        let name = bstr(property);
+        let mut var = Variant {
+            vt: 0,
+            reserved: [0; 3],
+            val: [0; 16],
+        };
+        let hr = f(obj, name, 0, &mut var, null_mut(), null_mut());
+        SysFreeString(name);
+        let value = if hr >= 0 { var.as_u8() } else { None };
+        VariantClear(&mut var);
+        value
+    }
+}
+
+fn wmi_brightness_current() -> Result<u8, String> {
+    let obj = wmi_first_instance("WmiMonitorBrightness")?;
+    let value = wmi_get_u8(obj, "CurrentBrightness");
+    unsafe { release(obj) };
+    value.ok_or_else(|| "CurrentBrightness missing".to_string())
+}
+
+fn wmi_brightness_set(pct: i32) -> Result<(), String> {
+    let services = wmi_connect()?;
+    unsafe {
+        // Instance path, cached after first lookup.
+        if state().wmi_path.is_empty() {
+            let obj = wmi_first_instance("WmiMonitorBrightnessMethods")?;
+            // IWbemClassObject::Get("__PATH") vtable 4
+            type Get = unsafe extern "system" fn(
+                *mut c_void,
+                *mut u16,
+                i32,
+                *mut Variant,
+                *mut i32,
+                *mut i32,
+            ) -> i32;
+            let f: Get = std::mem::transmute(com_call(obj, 4));
+            let name = bstr("__PATH");
+            let mut var = Variant {
+                vt: 0,
+                reserved: [0; 3],
+                val: [0; 16],
+            };
+            let hr = f(obj, name, 0, &mut var, null_mut(), null_mut());
+            SysFreeString(name);
+            let path = if hr >= 0 { var.as_bstr() } else { None };
+            VariantClear(&mut var);
+            release(obj);
+            state().wmi_path =
+                path.ok_or_else(|| format!("__PATH missing hr=0x{:08X}", hr as u32))?;
+        }
+        // Method in-params class, cached: GetObject + GetMethod.
+        if state().wmi_method_class.is_null() {
+            // IWbemServices::GetObject vtable 6
+            type GetObject = unsafe extern "system" fn(
+                *mut c_void,
+                *mut u16,
+                i32,
+                *mut c_void,
+                *mut *mut c_void,
+                *mut *mut c_void,
+            ) -> i32;
+            let f: GetObject = std::mem::transmute(com_call(services, 6));
+            let class_name = bstr("WmiMonitorBrightnessMethods");
+            let mut class_obj: *mut c_void = null_mut();
+            let hr = f(
+                services,
+                class_name,
+                0,
+                null_mut(),
+                &mut class_obj,
+                null_mut(),
+            );
+            SysFreeString(class_name);
+            if hr < 0 {
+                return Err(format!("GetObject methods class hr=0x{:08X}", hr as u32));
+            }
+            // IWbemClassObject::GetMethod vtable 19
+            type GetMethod = unsafe extern "system" fn(
+                *mut c_void,
+                *mut u16,
+                i32,
+                *mut *mut c_void,
+                *mut *mut c_void,
+            ) -> i32;
+            let f: GetMethod = std::mem::transmute(com_call(class_obj, 19));
+            let method = bstr("WmiSetBrightness");
+            let mut in_class: *mut c_void = null_mut();
+            let hr = f(class_obj, method, 0, &mut in_class, null_mut());
+            SysFreeString(method);
+            release(class_obj);
+            if hr < 0 {
+                return Err(format!("GetMethod WmiSetBrightness hr=0x{:08X}", hr as u32));
+            }
+            state().wmi_method_class = in_class;
+        }
+        // SpawnInstance vtable 15, Put vtable 5, ExecMethod vtable 24.
+        type Spawn = unsafe extern "system" fn(*mut c_void, i32, *mut *mut c_void) -> i32;
+        let f: Spawn = std::mem::transmute(com_call(state().wmi_method_class, 15));
+        let mut in_params: *mut c_void = null_mut();
+        let hr = f(state().wmi_method_class, 0, &mut in_params);
+        if hr < 0 {
+            return Err(format!("SpawnInstance hr=0x{:08X}", hr as u32));
+        }
+        type Put = unsafe extern "system" fn(*mut c_void, *mut u16, i32, *mut Variant, i32) -> i32;
+        let put: Put = std::mem::transmute(com_call(in_params, 5));
+        let timeout_name = bstr("Timeout");
+        let mut timeout = Variant::ui4(1);
+        let hr1 = put(in_params, timeout_name, 0, &mut timeout, 0);
+        SysFreeString(timeout_name);
+        let bright_name = bstr("Brightness");
+        let mut bright = Variant::ui1(pct.clamp(0, 100) as u8);
+        let hr2 = put(in_params, bright_name, 0, &mut bright, 0);
+        SysFreeString(bright_name);
+        if hr1 < 0 || hr2 < 0 {
+            release(in_params);
+            return Err(format!(
+                "Put params hr=0x{:08X}/0x{:08X}",
+                hr1 as u32, hr2 as u32
+            ));
+        }
+        type ExecMethod = unsafe extern "system" fn(
+            *mut c_void,
+            *mut u16,
+            *mut u16,
+            i32,
+            *mut c_void,
+            *mut c_void,
+            *mut *mut c_void,
+            *mut *mut c_void,
+        ) -> i32;
+        let f: ExecMethod = std::mem::transmute(com_call(services, 24));
+        let path = bstr(&state().wmi_path.clone());
+        let method = bstr("WmiSetBrightness");
+        let hr = f(
+            services,
+            path,
+            method,
+            0,
+            null_mut(),
+            in_params,
+            null_mut(),
+            null_mut(),
+        );
+        SysFreeString(path);
+        SysFreeString(method);
+        release(in_params);
+        if hr < 0 {
+            // Cached path/class may be stale after a display change.
+            state().wmi_path.clear();
+            return Err(format!(
+                "ExecMethod WmiSetBrightness hr=0x{:08X}",
+                hr as u32
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn brightness_get() -> Option<f32> {
+    let mut diag = BriDiag::default();
+    if let Some((policy, ac, dc)) = brightness_query_ioctl(&mut diag) {
+        // policy: 1 = AC, 2 = DC, 3 = both
+        let level = if policy == 2 { dc } else { ac };
+        return Some(level as f32 / 100.0);
+    }
+    wmi_brightness_current().ok().map(|v| v as f32 / 100.0)
+}
+
+/// Set brightness, IOCTL first with readback verify, WMI fallback.
+/// Err describes both failures; callers mark the overlay edge.
+fn brightness_set(level: f32) -> Result<(), String> {
+    let pct = (level.clamp(0.0, 1.0) * 100.0).round() as i32;
+    match brightness_set_ioctl(pct) {
+        Ok(true) => Ok(()),
+        Ok(false) => wmi_brightness_set(pct)
+            .map_err(|e| format!("IOCTL accepted but readback did not move; WMI: {e}")),
+        Err(code) => wmi_brightness_set(pct).map_err(|e| format!("IOCTL error {code}; WMI: {e}")),
+    }
+}
+
+/// Probe diagnostics: every step's HRESULT/error, both volume roles,
+/// LCD access mode, supported levels, WMI current, plus a same-value
+/// set roundtrip on each path so "overlay moves, nothing changes"
+/// is diagnosable from one paste.
+fn probe_diagnostics() {
+    println!("--- NoPilot diagnostics ---");
+    for (label, role) in [("console", E_CONSOLE), ("multimedia", E_MULTIMEDIA)] {
+        let d = volume_probe(role);
+        println!(
+            "volume {label}: create=0x{:08X} default=0x{:08X} activate=0x{:08X} get=0x{:08X} level={:?} muted={:?} device={}",
+            d.hr_create as u32,
+            d.hr_default as u32,
+            d.hr_activate as u32,
+            d.hr_get as u32,
+            d.level.map(|v| format!("{:.0}%", v * 100.0)),
+            d.muted,
+            if d.device_id.is_empty() { "(none)" } else { &d.device_id }
+        );
+    }
+    probe_audio_endpoints();
+    if let Some(level) = volume_get() {
+        // Change-and-restore: a same-value set cannot prove the set
+        // path moves anything, which is exactly the reported bug.
+        let test = if level <= 0.9 {
+            level + 0.1
+        } else {
+            level - 0.1
+        };
+        let hr = volume_set(test);
+        println!(
+            "volume set test {:.0}% -> {:.0}%: hr=0x{:08X} readback={:?}",
+            level * 100.0,
+            test * 100.0,
+            hr as u32,
+            volume_get().map(|v| format!("{:.0}%", v * 100.0))
+        );
+        let hr = volume_set(level);
+        println!(
+            "volume restore {:.0}%: hr=0x{:08X} readback={:?}",
+            level * 100.0,
+            hr as u32,
+            volume_get().map(|v| format!("{:.0}%", v * 100.0))
+        );
+    }
+    let mut diag = BriDiag::default();
+    let query = brightness_query_ioctl(&mut diag);
+    println!(
+        "brightness LCD: access=0x{:08X} open_error={} supported={:?} query={:?} query_error={}",
+        diag.access, diag.open_error, diag.supported, query, diag.query_error
+    );
+    match wmi_brightness_current() {
+        Ok(v) => println!("brightness WMI current: {v}%"),
+        Err(e) => println!("brightness WMI current failed: {e}"),
+    }
+    if let Some(level) = brightness_get() {
+        let pct = (level * 100.0).round() as i32;
+        match brightness_set_ioctl(pct) {
+            Ok(verified) => println!("brightness IOCTL same-value set: verified={verified}"),
+            Err(code) => println!("brightness IOCTL same-value set: error {code}"),
+        }
+        match wmi_brightness_set(pct) {
+            Ok(()) => println!(
+                "brightness WMI same-value set: ok, current={:?}",
+                wmi_brightness_current().ok()
+            ),
+            Err(e) => println!("brightness WMI same-value set failed: {e}"),
+        }
+    }
+    println!("--- end diagnostics ---");
 }
 
 // ---------- global state (single UI thread + hooks on same thread) ----------
@@ -600,6 +1336,17 @@ struct State {
     saved_cursor: POINT,
     brightness: f32,
     volume: f32,
+    // Last percent actually sent to each API; slide events fire far
+    // faster than levels change, so identical percents are skipped.
+    sent_brightness_pct: i32,
+    sent_volume_pct: i32,
+    // True when the last set on that edge failed; overlay shows "!".
+    brightness_failed: bool,
+    volume_failed: bool,
+    // Cached WMI connection for the brightness fallback.
+    wmi_services: *mut c_void,
+    wmi_method_class: *mut c_void,
+    wmi_path: String,
     preparsed: Vec<u8>,
     device: HANDLE,
     x_range: (i32, i32),
@@ -622,6 +1369,8 @@ fn apply(effect: Effect) {
             GetCursorPos(&mut st.saved_cursor);
             st.brightness = brightness_get().unwrap_or(st.brightness);
             st.volume = volume_get().unwrap_or(st.volume);
+            st.sent_brightness_pct = (st.brightness * 100.0).round() as i32;
+            st.sent_volume_pct = (st.volume * 100.0).round() as i32;
             if !st.overlay.is_null() {
                 ShowWindow(st.overlay, SW_SHOWNOACTIVATE);
                 InvalidateRect(st.overlay, null(), 1);
@@ -634,14 +1383,21 @@ fn apply(effect: Effect) {
             SetCursorPos(st.saved_cursor.x, st.saved_cursor.y);
         },
         Effect::SetLevel(edge, level) => {
+            let pct = (level.clamp(0.0, 1.0) * 100.0).round() as i32;
             match edge {
                 Edge::Brightness => {
                     st.brightness = level;
-                    brightness_set(level);
+                    if pct != st.sent_brightness_pct {
+                        st.sent_brightness_pct = pct;
+                        st.brightness_failed = brightness_set(level).is_err();
+                    }
                 }
                 Edge::Volume => {
                     st.volume = level;
-                    volume_set(level);
+                    if pct != st.sent_volume_pct {
+                        st.sent_volume_pct = pct;
+                        st.volume_failed = volume_set(level) < 0;
+                    }
                 }
             }
             unsafe {
@@ -874,14 +1630,21 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
         };
         FillRect(hdc, &full, bg);
         DeleteObject(bg);
-        for (i, (label, level)) in [("BRI", st.brightness), ("VOL", st.volume)]
-            .iter()
-            .enumerate()
+        for (i, (label, level, failed)) in [
+            ("BRI", st.brightness, st.brightness_failed),
+            ("VOL", st.volume, st.volume_failed),
+        ]
+        .iter()
+        .enumerate()
         {
             let y = 10 + i as i32 * 26;
             SetBkMode(hdc, 1); // TRANSPARENT
-            SetTextColor(hdc, 0x00F2_F2F2);
-            let text = wide(&format!("{label} {:3}%", (level * 100.0).round() as i32));
+            SetTextColor(hdc, if *failed { 0x003A_4AE0 } else { 0x00F2_F2F2 });
+            let mark = if *failed { "!" } else { "" };
+            let text = wide(&format!(
+                "{label} {:3}%{mark}",
+                (level * 100.0).round() as i32
+            ));
             TextOutW(hdc, 12, y, text.as_ptr(), text.len() as i32 - 1);
             let track = RECT {
                 left: 76,
@@ -1107,6 +1870,13 @@ pub fn run(probe: bool) -> i32 {
             saved_cursor: POINT::default(),
             brightness: brightness_get().unwrap_or(0.5),
             volume: volume_get().unwrap_or(0.5),
+            sent_brightness_pct: -1,
+            sent_volume_pct: -1,
+            brightness_failed: false,
+            volume_failed: false,
+            wmi_services: null_mut(),
+            wmi_method_class: null_mut(),
+            wmi_path: String::new(),
             preparsed: Vec::new(),
             device: null_mut(),
             x_range: (0, 1000),
@@ -1198,6 +1968,7 @@ pub fn run(probe: bool) -> i32 {
         }
 
         if probe {
+            probe_diagnostics();
             println!("NoPilot probe. Slide a finger on the touchpad edges.");
             println!("Press the Copilot key and Caps Lock, watch vk codes.");
             println!("Ctrl+C to stop. Paste this output back for calibration.");
