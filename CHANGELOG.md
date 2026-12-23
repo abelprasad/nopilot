@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.6
+
+- Screenshot keys work while armed: PrintScreen and Win+Shift+S
+  now disarm first (releasing ClipCursor and the mouse swallow)
+  and pass through untouched, so Snipping Tool can actually
+  select a region. F23 auto-repeat no longer re-arms while the
+  Copilot key is still held after Esc or a screenshot disarm.
+
 ## 0.2.5
 
 - Continuity fixed at the HID layer: a Precision TouchPad report
