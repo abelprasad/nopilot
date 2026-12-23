@@ -14,12 +14,12 @@ use crate::Edge;
 pub const OVERLAY_W: u32 = 300;
 pub const OVERLAY_H: u32 = 204;
 /// Ring center y (96-DPI px), shared with the text pass.
-pub const RING_CY: f32 = 134.0;
+pub const RING_CY: f32 = 132.0;
 /// Slider bar geometry (96-DPI px), shared with the text pass.
 pub const BAR_X: f32 = 20.0;
 pub const BAR_W: f32 = 260.0;
-pub const BRI_BAR_Y: f32 = 42.0;
-pub const VOL_BAR_Y: f32 = 86.0;
+pub const BRI_BAR_Y: f32 = 38.0;
+pub const VOL_BAR_Y: f32 = 82.0;
 
 #[derive(Debug, Clone, Copy)]
 pub struct OverlayState {
@@ -203,6 +203,16 @@ fn unpack(v: u32) -> Rgb {
     rgb(v)
 }
 
+/// Packed pixel for a 32bpp top-down DIB. The rasterizer packs
+/// 0x00RRGGBB; in little-endian DIB memory that same u32 is stored
+/// B,G,R,X, which is exactly the DIB channel order, so the value
+/// passes through unchanged. Swapping R and B here turned the
+/// amber brightness bar blue and the blue volume bar brown on
+/// the real screen (v0.2.16 screenshot).
+pub fn dib_pixel(rgb: u32) -> u32 {
+    rgb & 0x00FF_FFFF
+}
+
 /// Ring centers for the stats row. Battery absent: two rings
 /// centered. Shared with the text pass so values sit in rings.
 pub fn ring_centers(has_battery: bool) -> Vec<f32> {
@@ -222,7 +232,7 @@ pub fn render(state: &OverlayState, scale: f32) -> (u32, u32, Vec<u32>) {
     let mut px = vec![0x1C1C1Eu32; (width * height) as usize];
 
     // Hairline between sliders and stats.
-    let hy = (106.0 * scale).round() as u32;
+    let hy = (100.0 * scale).round() as u32;
     let hx0 = (BAR_X * scale).round() as u32;
     let hx1 = ((BAR_X + BAR_W) * scale).round() as u32;
     if hy < height {
@@ -235,8 +245,8 @@ pub fn render(state: &OverlayState, scale: f32) -> (u32, u32, Vec<u32>) {
     // dimmed in its own hue. Grey means muted only.
     let (bri, vol) = match state.active {
         None => ((0xFF9F0A, 0xFF9F0A), (0x0A84FF, 0x0A84FF)),
-        Some(Edge::Brightness) => ((0xFF9F0A, 0xFF9F0A), (0x2E5A8A, 0x2E5A8A)),
-        Some(Edge::Volume) => ((0x8A6428, 0x8A6428), (0x0A84FF, 0x0A84FF)),
+        Some(Edge::Brightness) => ((0xFF9F0A, 0xFF9F0A), (0x35699E, 0x35699E)),
+        Some(Edge::Volume) => ((0x9A6E24, 0x9A6E24), (0x0A84FF, 0x0A84FF)),
     };
     draw_bar(
         &mut px,
@@ -327,20 +337,20 @@ mod tests {
         let (w, h, px) = render(&state(), 1.0);
         assert_eq!((w, h), (300, 204));
         assert_eq!(at(&px, w, 150, 8), 0x1C1C1E);
-        assert_eq!(at(&px, w, 150, 106), 0x2C2C2E); // hairline
+        assert_eq!(at(&px, w, 150, 100), 0x2C2C2E); // hairline
     }
 
     #[test]
     fn bars_fill_flat_and_dimming() {
         let (w, _, px) = render(&state(), 1.0);
         // Brightness 64% active: fill to x=20+166=186 at bar center
-        // y=45. Inside fill: amber. Past fill: track.
-        let fill = at(&px, w, 100, 45);
+        // y=41. Inside fill: amber. Past fill: track.
+        let fill = at(&px, w, 100, 41);
         let (r, g, b) = ((fill >> 16) & 0xFF, (fill >> 8) & 0xFF, fill & 0xFF);
         assert!(r > 240 && (140..180).contains(&g) && b < 40, "{fill:06X}");
-        assert_eq!(at(&px, w, 260, 45), 0x333336);
+        assert_eq!(at(&px, w, 260, 41), 0x333336);
         // Volume dimmed while brightness active: blue but dark.
-        let vol = at(&px, w, 60, 89);
+        let vol = at(&px, w, 60, 85);
         assert!((vol & 0xFF) > ((vol >> 16) & 0xFF), "{vol:06X}");
         assert!((vol >> 16) & 0xFF < 0x60, "{vol:06X}");
     }
@@ -352,22 +362,22 @@ mod tests {
         s.volume = 1.0;
         s.active = None;
         let (w, _, px) = render(&s, 1.0);
-        assert_eq!(at(&px, w, 60, 45), 0x333336); // track only
-        let end = at(&px, w, 272, 89);
+        assert_eq!(at(&px, w, 60, 41), 0x333336); // track only
+        let end = at(&px, w, 272, 85);
         assert!((end & 0xFF) > 200, "{end:06X}"); // full blue end
     }
 
     #[test]
     fn rings_drawn_with_tracks() {
         let (w, _, px) = render(&state(), 1.0);
-        // CPU ring top point (63, 134-20=114): arc start, purple.
-        let cpu_top = at(&px, w, 63, 114);
+        // CPU ring top point (63, 132-20=112): arc start, purple.
+        let cpu_top = at(&px, w, 63, 112);
         assert!((cpu_top >> 16) & 0xFF > 150, "{cpu_top:06X}");
         // Memory 61%: bottom of ring (180deg) inside 220deg sweep.
-        let mem_bottom = at(&px, w, 150, 154);
+        let mem_bottom = at(&px, w, 150, 152);
         assert!((mem_bottom >> 8) & 0xFF > 150, "{mem_bottom:06X}");
         // Battery 84%: left point (270deg) inside 302deg sweep.
-        let batt_left = at(&px, w, 217, 134);
+        let batt_left = at(&px, w, 217, 132);
         assert!((batt_left >> 8) & 0xFF > 150, "{batt_left:06X}");
     }
 
@@ -378,12 +388,22 @@ mod tests {
         s.battery_pct = None;
         assert_eq!(ring_centers(false), vec![107.0, 193.0]);
         let (w, _, px) = render(&s, 1.0);
-        let vol = at(&px, w, 60, 89);
+        let vol = at(&px, w, 60, 85);
         let (r, g, b) = ((vol >> 16) & 0xFF, (vol >> 8) & 0xFF, vol & 0xFF);
         assert!(
             (r as i32 - g as i32).abs() <= 4 && (g as i32 - b as i32).abs() <= 8,
             "{vol:06X}"
         );
+    }
+
+    #[test]
+    fn dib_pixel_keeps_amber_amber_and_blue_blue() {
+        // Regression: v0.2.16 swapped R/B in the DIB copy, so the
+        // amber brightness bar rendered blue and the blue volume
+        // bar rendered brown on the real screen.
+        assert_eq!(dib_pixel(0xFF9F0A), 0xFF9F0A);
+        assert_eq!(dib_pixel(0x0A84FF), 0x0A84FF);
+        assert_eq!(dib_pixel(0x64D2FF), 0x64D2FF); // memory cyan
     }
 
     #[test]

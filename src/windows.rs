@@ -3042,8 +3042,10 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
         let old_bmp = SelectObject(mem, dib);
         let dst = std::slice::from_raw_parts_mut(bits as *mut u32, pixels.len());
         for (d, s) in dst.iter_mut().zip(pixels.iter()) {
-            // 0x00RRGGBB -> DIB memory order B,G,R,X.
-            *d = ((s & 0xFF) << 16) | (s & 0xFF00) | ((s >> 16) & 0xFF);
+            // 0x00RRGGBB as a little-endian u32 already stores
+            // B,G,R,X in DIB memory. Do not swap R and B: that
+            // rendered amber blue and blue brown (v0.2.16).
+            *d = nopilot::overlay::dib_pixel(*s);
         }
         SetBkMode(mem, 1); // TRANSPARENT
 
@@ -3130,7 +3132,7 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                 "\u{E706}",
                 "Brightness",
                 format!("{bri_pct}%"),
-                34,
+                30,
                 Edge::Brightness,
                 AMBER,
             ),
@@ -3151,7 +3153,7 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                 } else {
                     format!("{vol_pct}%")
                 },
-                78,
+                74,
                 Edge::Volume,
                 BLUE,
             ),
@@ -3218,8 +3220,8 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
         }
         for (i, (value, caption, vcolor, ccolor)) in ring_labels.iter().enumerate() {
             let cx = centers[i] as i32;
-            draw_center(value, cx, 139, 26, font_ring, *vcolor);
-            draw_center(caption, cx, 170, 40, font_caption, *ccolor);
+            draw_center(value, cx, 137, 26, font_ring, *vcolor);
+            draw_center(caption, cx, 168, 40, font_caption, *ccolor);
         }
 
         // WiFi line: strength glyph + SSID + signal, centered.
@@ -3246,12 +3248,12 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
         let text_w = ((extent.x as f32 / scale_f) as i32).min(220);
         let group_w = 14 + 6 + text_w;
         let gx = 150 - group_w / 2;
-        draw_center(wifi_glyph, gx + 7, 192, 10, font_wifi_icon, TEXT2);
+        draw_center(wifi_glyph, gx + 7, 190, 10, font_wifi_icon, TEXT2);
         draw(
             &wifi_text,
             gx + 20,
             gx + 20 + 220,
-            192,
+            190,
             0x0,
             font_wifi,
             TEXT2,
