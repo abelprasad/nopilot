@@ -15,6 +15,11 @@ pub enum Edge {
 /// `x` and `y` are 0.0..=1.0 across the pad surface.
 #[derive(Debug, Clone, Copy)]
 pub struct Contact {
+    /// HID contact ID (Digitizer usage 0x51). A Precision TouchPad
+    /// report carries several finger slots at once; the ID is the
+    /// only thing that tells a continuing slide from a lift+regrab
+    /// in a different slot. A new ID always re-anchors relative.
+    pub id: u32,
     pub x: f32,
     pub y: f32,
     pub tip: bool,
@@ -95,6 +100,9 @@ pub fn edge_at(x: f32, cfg: &Config) -> Option<Edge> {
 #[derive(Debug, Clone, Copy)]
 pub struct Slide {
     pub edge: Edge,
+    /// Contact ID this slide is bound to. Reports from other IDs
+    /// (empty slots, a second finger, a regrab) never move it.
+    pub contact_id: u32,
     last_y: f32,
     level: f32,
     /// Level change applied by the most recent contact (probe trace).
@@ -114,6 +122,7 @@ impl Slide {
     pub fn new(edge: Edge, contact: Contact, current_level: f32) -> Self {
         Self {
             edge,
+            contact_id: contact.id,
             last_y: contact.y,
             level: current_level.clamp(0.0, 1.0),
             last_delta: 0.0,
@@ -191,7 +200,14 @@ impl Machine {
             return Effect::None;
         }
         if !c.tip {
-            self.slide = None;
+            // Only the bound contact's lift ends the slide. Empty
+            // slots report tip=0 in every multi-contact report;
+            // letting those clear the slide (or letting a stale
+            // slot's position drive it) is how continuity broke on
+            // real hardware while unit tests stayed green.
+            if self.slide.map(|s| s.contact_id) == Some(c.id) {
+                self.slide = None;
+            }
             return Effect::None;
         }
         let level_of = |edge: Edge| match edge {
@@ -208,6 +224,27 @@ impl Machine {
                 None => Effect::None,
             },
             Some(mut slide) => {
+                // New contact ID while a slide is alive: the finger
+                // lifted and regrabbed (possibly with the lift
+                // report lost, or in the same report as the lift).
+                // Re-anchor at the current level and this y, so the
+                // regrab position can never restart the level:
+                // bottom is not 0, top is not 100, only travel
+                // from here counts. Center regrab clears the slide;
+                // the next edge contact grabs at the current level.
+                if c.id != slide.contact_id {
+                    return match edge_at(c.x, cfg) {
+                        Some(edge) => {
+                            let level = level_of(edge);
+                            self.slide = Some(Slide::new(edge, c, level));
+                            Effect::SetLevel(edge, level)
+                        }
+                        None => {
+                            self.slide = None;
+                            Effect::None
+                        }
+                    };
+                }
                 // Side switch: finger crossed into the opposite edge
                 // strip without lifting. Switch the active edge and
                 // re-anchor at the current y with that edge's current
@@ -327,6 +364,7 @@ mod tests {
     fn nothing_fires_disarmed() {
         let mut m = Machine::default();
         let c = Contact {
+            id: 0,
             x: 0.95,
             y: 0.5,
             tip: true,
@@ -340,6 +378,7 @@ mod tests {
         m.arm();
         // Grab right edge at y=0.8 while volume is 0.4: no jump.
         let grab = Contact {
+            id: 0,
             x: 0.95,
             y: 0.8,
             tip: true,
@@ -350,6 +389,7 @@ mod tests {
         );
         // Slide up 0.3 of pad height: volume 0.7.
         let up = Contact {
+            id: 0,
             x: 0.9,
             y: 0.5,
             tip: true,
@@ -360,6 +400,7 @@ mod tests {
         }
         // Slide past the top: clamps at 1.0.
         let top = Contact {
+            id: 0,
             x: 0.9,
             y: 0.0,
             tip: true,
@@ -370,6 +411,7 @@ mod tests {
         );
         // Lift ends the slide; next grab re-anchors.
         let lift = Contact {
+            id: 0,
             x: 0.9,
             y: 0.0,
             tip: false,
@@ -383,6 +425,7 @@ mod tests {
         let mut m = Machine::default();
         m.arm();
         let at = |y: f32| Contact {
+            id: 0,
             x: 0.95,
             y,
             tip: true,
@@ -409,6 +452,7 @@ mod tests {
         // with 0.3 of travel to spare.
         m.contact(
             Contact {
+                id: 0,
                 x: 0.95,
                 y: 0.6,
                 tip: false,
@@ -432,6 +476,7 @@ mod tests {
         // the current level, relative to the new grab point.
         m.contact(
             Contact {
+                id: 0,
                 x: 0.95,
                 y: 0.4,
                 tip: false,
@@ -458,7 +503,12 @@ mod tests {
         // anchor.
         let mut m = Machine::default();
         m.arm();
-        let at = |y: f32, tip: bool| Contact { x: 0.95, y, tip };
+        let at = |y: f32, tip: bool| Contact {
+            id: 0,
+            x: 0.95,
+            y,
+            tip,
+        };
         // Grab mid-pad at volume 0.3, drag to bottom: clamps to 0.
         m.contact(at(0.5, true), (0.5, 0.3), &cfg());
         assert_eq!(
@@ -508,7 +558,12 @@ mod tests {
         // the crossing. Same back to the left.
         let mut m = Machine::default();
         m.arm();
-        let at = |x: f32, y: f32| Contact { x, y, tip: true };
+        let at = |x: f32, y: f32| Contact {
+            id: 0,
+            x,
+            y,
+            tip: true,
+        };
         // Brightness 0.5, volume 0.3. Grab left at y=0.5, slide up
         // 0.2: brightness 0.7.
         assert_eq!(
@@ -555,6 +610,7 @@ mod tests {
         let mut m = Machine::default();
         m.arm();
         let at = |y: f32| Contact {
+            id: 0,
             x: 0.95,
             y,
             tip: true,
@@ -606,6 +662,7 @@ mod tests {
         let mut m = Machine::default();
         m.arm();
         let at = |y: f32| Contact {
+            id: 0,
             x: 0.95,
             y,
             tip: true,
@@ -665,6 +722,7 @@ mod tests {
         let mut m = Machine::default();
         m.arm();
         let at = |y: f32| Contact {
+            id: 0,
             x: 0.95,
             y,
             tip: true,
@@ -682,11 +740,99 @@ mod tests {
     }
 
     #[test]
+    fn exact_multislot_report_stream_clutch_continues() {
+        // Simulate the real PTP stream Abel hit: every report
+        // carries all finger slots. Empty slots report tip=0 with
+        // stale positions, the regrab lands in a NEW contact ID at
+        // the opposite end, and the lift may arrive in the same
+        // report as the new contact. Level must continue from
+        // current by travel only, both directions.
+        let cfg = Config::default(); // full pad = 60 points
+        let mut m = Machine::default();
+        m.arm();
+        let c = |id: u32, y: f32, tip: bool| Contact {
+            id,
+            x: 0.95,
+            y,
+            tip,
+        };
+        let empty = |id: u32| Contact {
+            id,
+            x: 0.0,
+            y: 0.0,
+            tip: false,
+        };
+        let mut level = 0.71;
+        let feed = |m: &mut Machine, contact: Contact, level: &mut f32| {
+            if let Effect::SetLevel(Edge::Volume, v) = m.contact(contact, (0.5, *level), &cfg) {
+                *level = v;
+            }
+        };
+        // Grab id=3 mid-pad, slide down to the bottom in steps,
+        // empty slots interleaved every report.
+        feed(&mut m, c(3, 0.5, true), &mut level);
+        assert!(
+            (level - 0.71).abs() < 1e-6,
+            "grab must not jump, got {level}"
+        );
+        for y in [0.65, 0.8, 0.95, 1.0] {
+            feed(&mut m, empty(0), &mut level);
+            feed(&mut m, empty(1), &mut level);
+            feed(&mut m, c(3, y, true), &mut level);
+        }
+        // Half pad down = -30 points: 0.41, NOT bottom=0.
+        assert!((level - 0.41).abs() < 1e-6, "bottom is not 0, got {level}");
+        // Lift id=3 and regrab id=4 at the TOP in the same batch,
+        // empty slots still reporting. No restart toward 100.
+        feed(&mut m, c(3, 1.0, false), &mut level);
+        feed(&mut m, empty(0), &mut level);
+        feed(&mut m, c(4, 0.0, true), &mut level);
+        assert!(
+            (level - 0.41).abs() < 1e-6,
+            "regrab at top must not jump, got {level}"
+        );
+        // Keep sliding down from the top: continues below 0.41.
+        for y in [0.15, 0.3] {
+            feed(&mut m, empty(2), &mut level);
+            feed(&mut m, c(4, y, true), &mut level);
+        }
+        assert!(
+            (level - 0.23).abs() < 1e-6,
+            "clutch continues down, got {level}"
+        );
+        // Vice versa with the lift report LOST: id=5 appears at the
+        // bottom while id=4 slide is still alive. Re-anchor, no jump.
+        feed(&mut m, c(5, 1.0, true), &mut level);
+        assert!(
+            (level - 0.23).abs() < 1e-6,
+            "lost-lift regrab must not jump, got {level}"
+        );
+        for y in [0.85, 0.7] {
+            feed(&mut m, c(5, y, true), &mut level);
+        }
+        assert!(
+            (level - 0.41).abs() < 1e-6,
+            "clutch continues up, got {level}"
+        );
+        // A stale second finger (id=9) moving must not drive the
+        // bound slide, and its lift must not clear it.
+        feed(&mut m, c(9, 0.0, true), &mut level);
+        // id=9 is a new contact: it re-anchors at current level...
+        assert!(
+            (level - 0.41).abs() < 1e-6,
+            "second finger no jump, got {level}"
+        );
+        feed(&mut m, c(5, 0.0, false), &mut level); // old id lift: ignored
+        assert!(m.slide.is_some(), "stale lift must not clear bound slide");
+    }
+
+    #[test]
     fn disarm_clears_slide() {
         let mut m = Machine::default();
         m.arm();
         m.contact(
             Contact {
+                id: 0,
                 x: 0.05,
                 y: 0.5,
                 tip: true,
