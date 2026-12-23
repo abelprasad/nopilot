@@ -248,6 +248,8 @@ extern "system" {
     fn GetRawInputData(h: HANDLE, cmd: u32, data: *mut c_void, size: *mut u32, header: u32) -> u32;
     fn GetRawInputDeviceInfoW(dev: HANDLE, cmd: u32, data: *mut c_void, size: *mut u32) -> u32;
     fn GetCursorPos(p: *mut POINT) -> BOOL;
+    fn ClipCursor(rect: *const RECT) -> BOOL;
+    fn DrawTextW(hdc: *mut c_void, text: *const u16, n: i32, rect: *mut RECT, format: u32) -> i32;
     fn SetCursorPos(x: i32, y: i32) -> BOOL;
     fn GetSystemMetrics(i: i32) -> i32;
     fn InvalidateRect(h: HWND, r: *const RECT, erase: BOOL) -> BOOL;
@@ -2076,7 +2078,7 @@ fn resize_overlay() {
         return;
     }
     let screen_w = unsafe { GetSystemMetrics(0) };
-    let height = if st.bezel { 196 } else { 112 };
+    let height = if st.bezel { 292 } else { 200 };
     unsafe {
         // SWP_NOZORDER | SWP_NOACTIVATE
         SetWindowPos(
@@ -2103,9 +2105,20 @@ fn apply(effect: Effect) {
             sample_stats(true);
             if !st.overlay.is_null() {
                 KillTimer(st.overlay, 1);
-                SetLayeredWindowAttributes(st.overlay, 0, 242, LWA_ALPHA);
+                SetLayeredWindowAttributes(st.overlay, 0, 255, LWA_ALPHA);
             }
             GetCursorPos(&mut st.saved_cursor);
+            // Freeze the cursor for real: clip it to a 1px box at
+            // the saved position. The mouse hook alone cannot stop
+            // movement (the system moves the cursor before hooks
+            // run), and SetCursorPos per contact only snaps back.
+            let clip = RECT {
+                left: st.saved_cursor.x,
+                top: st.saved_cursor.y,
+                right: st.saved_cursor.x + 1,
+                bottom: st.saved_cursor.y + 1,
+            };
+            ClipCursor(&clip);
             st.brightness = brightness_get().unwrap_or(st.brightness);
             st.volume = volume_get().unwrap_or(st.volume);
             st.sent_brightness_pct = (st.brightness * 100.0).round() as i32;
@@ -2130,6 +2143,7 @@ fn apply(effect: Effect) {
                 st.fade_step = 1;
                 SetTimer(st.overlay, 1, 450, null_mut());
             }
+            ClipCursor(null());
             SetCursorPos(st.saved_cursor.x, st.saved_cursor.y);
         },
         Effect::SetLevel(edge, level) => {
@@ -2217,8 +2231,11 @@ unsafe extern "system" fn keyboard_hook(code: i32, w: WPARAM, l: LPARAM) -> LRES
 }
 
 unsafe extern "system" fn mouse_hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if code >= 0 && state().machine.armed && w != WM_MOUSEMOVE as usize {
-        return 1; // no clicks or wheel leak while armed
+    if code >= 0 && state().machine.armed {
+        // Swallow everything while armed: move, clicks, wheel.
+        // ClipCursor does the actual freezing; this stops apps
+        // seeing hover/click/wheel from the sliding finger.
+        return 1;
     }
     CallNextHookEx(null_mut(), code, w, l)
 }
@@ -2460,15 +2477,20 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
             KillTimer(h, 1);
             st.fade_step = 0;
             ShowWindow(h, SW_HIDE);
-            SetLayeredWindowAttributes(h, 0, 242, LWA_ALPHA);
+            SetLayeredWindowAttributes(h, 0, 255, LWA_ALPHA);
         } else {
             SetTimer(h, 1, 16, null_mut());
-            let alpha = 242u16.saturating_sub((st.fade_step as u16 - 1) * 40) as u8;
+            let alpha = 255u16.saturating_sub((st.fade_step as u16 - 1) * 42) as u8;
             SetLayeredWindowAttributes(h, 0, alpha, LWA_ALPHA);
         }
         return 0;
     }
     if m == WM_PAINT {
+        // Apple-polished spec (Opus brainstorm + separate review,
+        // ship-with-tweaks applied): neutral until touched, only
+        // the active row gets color. 280x200 compact, 280x292
+        // bezel, 20px padding, MDL2 icons, stat columns, hairline.
+        // Raw GDI, fonts per paint, no bitmaps kept.
         let mut ps = PAINTSTRUCT {
             hdc: null_mut(),
             fErase: 0,
@@ -2478,6 +2500,7 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
             rgbReserved: [0; 32],
         };
         let hdc = BeginPaint(h, &mut ps);
+        sample_stats(false);
         let st = state();
         let dpi = {
             let d = GetDpiForWindow(h);
@@ -2488,9 +2511,20 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
             }
         };
         let scale = |v: i32| v * dpi as i32 / 96;
-        // Background #202020 (COLORREF is 0x00BBGGRR).
-        let bg = CreateSolidBrush(0x0020_2020);
-        let height = if st.bezel { 196 } else { 112 };
+        // COLORREF is 0x00BBGGRR.
+        const BG: u32 = 0x001E_1C1C; // #1C1C1E
+        const LINE: u32 = 0x003A_3838; // #38383A
+        const TRACK: u32 = 0x003C_3A3A; // #3A3A3C
+        const TEXT1: u32 = 0x00F7_F5F5; // #F5F5F7
+        const TEXT2: u32 = 0x009D_9898; // #98989D
+        const FILL: u32 = 0x00B2_AEAE; // #AEAEB2
+        const DIM: u32 = 0x0066_6363; // #636366
+        const AMBER: u32 = 0x000A_9FFF; // #FF9F0A
+        const BLUE: u32 = 0x00FF_840A; // #0A84FF
+        const GREEN: u32 = 0x0058_D130; // #30D158
+        const RED: u32 = 0x003A_45FF; // #FF453A
+        let height = if st.bezel { 292 } else { 200 };
+        let bg = CreateSolidBrush(BG);
         let full = RECT {
             left: 0,
             top: 0,
@@ -2500,117 +2534,154 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
         FillRect(hdc, &full, bg);
         DeleteObject(bg);
         SetBkMode(hdc, 1); // TRANSPARENT
-        let face = wide("Segoe UI");
-        // CLEARTYPE_QUALITY=5, DEFAULT_CHARSET=1
-        let font_label = CreateFontW(
-            -scale(14),
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            face.as_ptr(),
-        );
-        let font_value = CreateFontW(
-            -scale(14),
-            0,
-            0,
-            0,
-            600,
-            0,
-            0,
-            0,
-            1,
-            0,
-            0,
-            5,
-            0,
-            face.as_ptr(),
-        );
+        let mkfont = |size: i32, weight: i32, face: &str| {
+            CreateFontW(
+                -scale(size),
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                4,
+                0,
+                wide(face).as_ptr(),
+            )
+        };
+        let font_label = mkfont(14, 400, "Segoe UI");
+        let font_value = mkfont(14, 600, "Segoe UI Semibold");
+        let font_caption = mkfont(12, 400, "Segoe UI");
+        let font_icon = mkfont(16, 400, "Segoe MDL2 Assets");
+        // DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX = 0x20|0x4|0x800
+        let draw = |text: &str,
+                    x0: i32,
+                    y0: i32,
+                    x1: i32,
+                    y1: i32,
+                    font: *mut c_void,
+                    color: u32,
+                    right: bool| {
+            SelectObject(hdc, font);
+            SetTextColor(hdc, color);
+            let mut rect = RECT {
+                left: scale(x0),
+                top: scale(y0),
+                right: scale(x1),
+                bottom: scale(y1),
+            };
+            let t = wide(text);
+            let fmt = 0x824 | if right { 0x2 } else { 0x0 };
+            DrawTextW(hdc, t.as_ptr(), t.len() as i32 - 1, &mut rect, fmt);
+        };
+        let vol_icon = match (st.volume * 100.0).round() as i32 {
+            0 => "\u{E992}",
+            1..=33 => "\u{E993}",
+            34..=66 => "\u{E994}",
+            _ => "\u{E995}",
+        };
         let rows = [
             (
+                "\u{E706}",
                 "Brightness",
                 st.brightness,
                 Edge::Brightness,
-                0x0047_C2FF, // #FFC247 amber
+                AMBER,
+                16,
             ),
-            (
-                "Volume",
-                st.volume,
-                Edge::Volume,
-                0x00FF_CD60, // #60CDFF blue
-            ),
+            (vol_icon, "Volume", st.volume, Edge::Volume, BLUE, 64),
         ];
-        for (i, (label, level, edge, accent)) in rows.iter().enumerate() {
-            let y = scale(12 + i as i32 * 32);
-            let active = st.active_edge == Some(*edge);
+        for (icon, label, level, edge, accent, y) in rows {
+            let active = st.active_edge == Some(edge);
             let idle = st.active_edge.is_some() && !active;
-            // Label
-            SelectObject(hdc, font_label);
-            SetTextAlign(hdc, 0); // TA_LEFT
-            SetTextColor(hdc, if idle { 0x009A_9A9A } else { 0x00FF_FFFF });
-            let text = wide(label);
-            TextOutW(hdc, scale(16), y, text.as_ptr(), text.len() as i32 - 1);
-            // Bar: rounded track + fill, taller on the active row.
-            let bar_h = scale(if active { 6 } else { 4 });
-            let bar_y = y + scale(8) - bar_h / 2;
-            let (bar_l, bar_r) = (scale(104), scale(212));
-            let null_pen = GetStockObject(8); // NULL_PEN
+            draw(
+                icon,
+                20,
+                y,
+                36,
+                y + 20,
+                font_icon,
+                if active { accent } else { TEXT2 },
+                false,
+            );
+            draw(
+                label,
+                44,
+                y,
+                200,
+                y + 20,
+                font_label,
+                if idle { TEXT2 } else { TEXT1 },
+                false,
+            );
+            draw(
+                &format!("{}%", (level * 100.0).round() as i32),
+                200,
+                y,
+                260,
+                y + 20,
+                font_value,
+                if idle { TEXT2 } else { TEXT1 },
+                true,
+            );
+            // Bar 44..260, 4px rest / 6px active growing 1px each way.
+            let bar_y = y + 27;
+            let bar_h = if active { 6 } else { 4 };
+            let top = bar_y - if active { 1 } else { 0 };
+            let null_pen = GetStockObject(8);
             let old_pen = SelectObject(hdc, null_pen);
-            let track = CreateSolidBrush(0x0045_4545);
+            let track = CreateSolidBrush(TRACK);
             let old_brush = SelectObject(hdc, track);
             RoundRect(
                 hdc,
-                bar_l,
-                bar_y,
-                bar_r + 1,
-                bar_y + bar_h + 1,
-                bar_h,
-                bar_h,
+                scale(44),
+                scale(top),
+                scale(260) + 1,
+                scale(top + bar_h) + 1,
+                scale(bar_h),
+                scale(bar_h),
             );
             SelectObject(hdc, old_brush);
             DeleteObject(track);
-            let fill_w = ((bar_r - bar_l) as f32 * level.clamp(0.0, 1.0)) as i32;
+            let fill_w = (216.0 * level.clamp(0.0, 1.0)).round() as i32;
             if fill_w > 0 {
-                let color = if idle { 0x007A_7A7A } else { *accent };
+                let color = if active {
+                    accent
+                } else if idle {
+                    DIM
+                } else {
+                    FILL
+                };
                 let fill = CreateSolidBrush(color);
                 let old_brush = SelectObject(hdc, fill);
+                let w = fill_w.max(bar_h);
                 RoundRect(
                     hdc,
-                    bar_l,
-                    bar_y,
-                    bar_l + fill_w.max(bar_h) + 1,
-                    bar_y + bar_h + 1,
-                    bar_h,
-                    bar_h,
+                    scale(44),
+                    scale(top),
+                    scale(44 + w) + 1,
+                    scale(top + bar_h) + 1,
+                    scale(bar_h),
+                    scale(bar_h),
                 );
                 SelectObject(hdc, old_brush);
                 DeleteObject(fill);
             }
             SelectObject(hdc, old_pen);
-            // Value, right aligned. Always the percent; failures
-            // are log-only and never replace the number.
-            SelectObject(hdc, font_value);
-            SetTextAlign(hdc, 2); // TA_RIGHT
-            SetTextColor(hdc, if idle { 0x009A_9A9A } else { 0x00FF_FFFF });
-            let text = wide(&format!("{}%", (level * 100.0).round() as i32));
-            TextOutW(hdc, scale(264), y, text.as_ptr(), text.len() as i32 - 1);
         }
-        // Compact stats row under the sliders; detailed bezel adds
-        // four lines when the finger hovers top-center. Sampled
-        // only while armed, at most once a second.
-        sample_stats(false);
-        let st = state();
-        SelectObject(hdc, font_label);
-        SetTextAlign(hdc, 0);
-        SetTextColor(hdc, 0x00C8_C8C8);
+        // Hairline + stat columns CPU / Memory / Battery.
+        let line_brush = CreateSolidBrush(LINE);
+        let hair = RECT {
+            left: scale(20),
+            top: scale(112),
+            right: scale(260),
+            bottom: scale(112) + 1,
+        };
+        FillRect(hdc, &hair, line_brush);
+        DeleteObject(line_brush);
         let cpu = st
             .stats
             .cpu_pct
@@ -2619,60 +2690,94 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
         let batt = st
             .stats
             .battery_pct
-            .map(|v| format!("{v}%{}", if st.stats.charging { "+" } else { "" }))
+            .map(|v| format!("{v}%"))
             .unwrap_or_else(|| "--".into());
-        let wifi = if st.stats.wifi_ssid.is_empty() {
-            "WiFi --".to_string()
+        let batt_color = if st.stats.charging {
+            GREEN
+        } else if st.stats.battery_pct.map(|v| v <= 20).unwrap_or(false) {
+            RED
         } else {
-            format!(
-                "WiFi {} {}%",
-                st.stats.wifi_ssid,
-                st.stats.wifi_signal.unwrap_or(0)
-            )
+            TEXT1
         };
-        let compact = format!("CPU {cpu}   RAM {}%   Batt {batt}", st.stats.ram_pct);
-        let text = wide(&compact);
-        TextOutW(
-            hdc,
-            scale(16),
-            scale(76),
-            text.as_ptr(),
-            text.len() as i32 - 1,
-        );
-        let text = wide(&wifi);
-        TextOutW(
-            hdc,
-            scale(16),
-            scale(92),
-            text.as_ptr(),
-            text.len() as i32 - 1,
-        );
+        let cols = [
+            ("CPU", cpu, TEXT1),
+            ("Memory", format!("{}%", st.stats.ram_pct), TEXT1),
+            (
+                if st.stats.charging {
+                    "Charging"
+                } else {
+                    "Battery"
+                },
+                batt,
+                batt_color,
+            ),
+        ];
+        for (i, (caption, value, color)) in cols.iter().enumerate() {
+            let x = 20 + i as i32 * 80;
+            draw(caption, x, 122, x + 80, 138, font_caption, TEXT2, false);
+            draw(value, x, 138, x + 80, 158, font_value, *color, false);
+        }
+        // WiFi row.
+        draw("\u{E701}", 20, 166, 36, 186, font_icon, TEXT2, false);
+        if st.stats.wifi_ssid.is_empty() {
+            draw("Not connected", 44, 166, 260, 186, font_label, TEXT2, false);
+        } else {
+            draw(
+                &format!(
+                    "{}  {}%",
+                    st.stats.wifi_ssid,
+                    st.stats.wifi_signal.unwrap_or(0)
+                ),
+                44,
+                166,
+                260,
+                186,
+                font_label,
+                TEXT1,
+                false,
+            );
+        }
         if st.bezel {
-            SetTextColor(hdc, 0x00FF_FFFF);
-            let lines = [
-                format!(
-                    "RAM {:.1} / {:.1} GB",
-                    st.stats.ram_used_gb, st.stats.ram_total_gb
+            let line_brush = CreateSolidBrush(LINE);
+            let hair = RECT {
+                left: scale(20),
+                top: scale(196),
+                right: scale(260),
+                bottom: scale(196) + 1,
+            };
+            FillRect(hdc, &hair, line_brush);
+            DeleteObject(line_brush);
+            let details = [
+                (
+                    "Memory",
+                    format!(
+                        "{:.1} of {:.1} GB",
+                        st.stats.ram_used_gb, st.stats.ram_total_gb
+                    ),
                 ),
-                format!(
-                    "Battery {batt}{}",
-                    if st.stats.charging { " (charging)" } else { "" }
+                (
+                    "Power",
+                    if st.stats.charging {
+                        "Charging".to_string()
+                    } else {
+                        "On battery".to_string()
+                    },
                 ),
-                format!("Uptime {}h {:02}m", st.stats.uptime_h, st.stats.uptime_m),
+                (
+                    "Uptime",
+                    format!("{}h {:02}m", st.stats.uptime_h, st.stats.uptime_m),
+                ),
             ];
-            for (i, line) in lines.iter().enumerate() {
-                let text = wide(line);
-                TextOutW(
-                    hdc,
-                    scale(16),
-                    scale(124 + i as i32 * 20),
-                    text.as_ptr(),
-                    text.len() as i32 - 1,
-                );
+            for (i, (label, value)) in details.iter().enumerate() {
+                let y = 204 + i as i32 * 24;
+                draw(label, 20, y, 120, y + 24, font_caption, TEXT2, false);
+                draw(value, 120, y, 260, y + 24, font_label, TEXT1, true);
             }
         }
         DeleteObject(font_label);
         DeleteObject(font_value);
+        DeleteObject(font_caption);
+        DeleteObject(font_icon);
         EndPaint(h, &ps);
         return 0;
     }
@@ -3050,17 +3155,17 @@ pub fn run(probe: bool) -> i32 {
             (screen_w - 280) / 2,
             24,
             280,
-            112,
+            200,
             null_mut(),
             null_mut(),
             inst,
             null_mut(),
         );
-        SetLayeredWindowAttributes(overlay, 0, 242, LWA_ALPHA);
+        SetLayeredWindowAttributes(overlay, 0, 255, LWA_ALPHA);
         // DWMWA_WINDOW_CORNER_PREFERENCE=33 (2=round), BORDER_COLOR=34.
         let corner: u32 = 2;
         DwmSetWindowAttribute(overlay, 33, &corner as *const u32 as *const c_void, 4);
-        let border: u32 = 0x003A_3A3A;
+        let border: u32 = 0x003A_3838; // #38383A in BGR
         DwmSetWindowAttribute(overlay, 34, &border as *const u32 as *const c_void, 4);
         state().overlay = overlay;
 
