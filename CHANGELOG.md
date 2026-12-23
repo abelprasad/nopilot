@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.0
+
+- Detached tray launch: GUI subsystem, double-click opens no console
+  and closing a terminal cannot kill NoPilot. CLI subcommands borrow
+  the parent terminal for output.
+- `nopilot install`: copies to `%LOCALAPPDATA%\NoPilot`, Start Menu
+  and Desktop shortcuts, autostart at login, launches into the tray.
+  `nopilot uninstall` removes shortcuts and autostart.
+- Auto-updater, manual only, zero idle cost: tray "Check for updates"
+  or `nopilot update` checks GitHub Releases, verifies the download
+  against the release SHA-256 asset, keeps the previous exe as
+  `nopilot.exe.bak`, and offers restart. Tray rollback restores it.
+  Private repo needs a token in `%APPDATA%\nopilot\token.txt`;
+  see `docs/UPDATER.md`.
+- Release workflow: pushing a `v*` tag builds the exe and checksum
+  asset and publishes the GitHub Release.
+
 ## 0.1.1
 
 - Volume now targets the eMultimedia default endpoint (the one the

@@ -19,11 +19,24 @@ Download `nopilot.exe` from Releases, or build it:
 
 ```powershell
 cargo build --release
-.\target\release\nopilot.exe
+.\target\release\nopilot.exe install
 ```
 
-It runs in the system tray. Right-click the tray icon to pause, enable
-autostart, or exit. First run creates `%APPDATA%\nopilot\config.txt`.
+`install` copies NoPilot to `%LOCALAPPDATA%\NoPilot`, adds Start Menu
+and Desktop shortcuts, enables autostart at login, and launches it
+detached into the tray: no console window, closing a terminal cannot
+kill it. Double-clicking the exe also just runs it in the tray.
+Right-click the tray icon to pause, toggle autostart, check for
+updates, roll back, or exit. First run creates
+`%APPDATA%\nopilot\config.txt`.
+
+## Updates
+
+Manual only, zero idle cost: tray "Check for updates" or
+`nopilot update` checks GitHub Releases, verifies the download
+against the release SHA-256, keeps the previous version for rollback,
+and offers restart. While the repo is private it needs a token in
+`%APPDATA%\nopilot\token.txt`. Design: `docs/UPDATER.md`.
 
 ## Use
 

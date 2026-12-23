@@ -1,0 +1,33 @@
+name: release
+
+# Push a version tag (v0.2.0) to publish a GitHub Release with the
+# exe and its SHA-256. The in-app updater refuses releases without
+# the checksum asset, so both files are mandatory here.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test
+      - run: cargo build --release
+      - name: Stage exe and checksum
+        shell: pwsh
+        run: |
+          Copy-Item target/release/nopilot.exe nopilot.exe
+          $hash = (Get-FileHash nopilot.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  nopilot.exe" | Out-File -Encoding ascii nopilot.exe.sha256
+          Get-Item nopilot.exe | Select-Object Name, Length
+          Get-Content nopilot.exe.sha256
+      - name: Create release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME nopilot.exe nopilot.exe.sha256 --title "NoPilot $env:GITHUB_REF_NAME" --generate-notes
