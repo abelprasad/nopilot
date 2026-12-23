@@ -1,4 +1,4 @@
-<p align="center"><img src="assets/logo.png" width="160" alt="NoPilot logo: a smiling keycap between amber and blue edge sliders"></p>
+<p align="center"><img src="assets/logo.png" width="160" alt="NoPilot logo: an amber wrench and a blue screwdriver standing on a dark keycap tile"></p>
 
 # NoPilot
 
