@@ -203,6 +203,42 @@ fn unpack(v: u32) -> Rgb {
     rgb(v)
 }
 
+/// Compact uptime: "45m", "3h 12m", "2d 4h". Seconds never
+/// shown; the overlay is a glance, not a stopwatch.
+pub fn format_uptime(ms: u64) -> String {
+    let mins = ms / 60_000;
+    if mins < 60 {
+        format!("{mins}m")
+    } else if mins < 60 * 24 {
+        format!("{}h {}m", mins / 60, mins % 60)
+    } else {
+        format!("{}d {}h", mins / (60 * 24), (mins % (60 * 24)) / 60)
+    }
+}
+
+/// Exact physical-memory percent in use. MEMORYSTATUSEX
+/// dwMemoryLoad is documented as approximate; total/avail is not.
+pub fn ram_pct(total: u64, avail: u64) -> u32 {
+    if total == 0 {
+        return 0;
+    }
+    let used = total.saturating_sub(avail);
+    ((used * 100 + total / 2) / total).min(100) as u32
+}
+
+/// CPU busy percent between two GetSystemTimes samples. Kernel
+/// time includes idle, so total = kernel + user and busy =
+/// total - idle. Returns None on a zero-length interval.
+pub fn cpu_pct(prev: (u64, u64, u64), cur: (u64, u64, u64)) -> Option<u32> {
+    let total = cur.1.saturating_sub(prev.1) + cur.2.saturating_sub(prev.2);
+    if total == 0 {
+        return None;
+    }
+    let idle = cur.0.saturating_sub(prev.0);
+    let busy = total.saturating_sub(idle);
+    Some(((busy * 100 + total / 2) / total).min(100) as u32)
+}
+
 /// Packed pixel for a 32bpp top-down DIB. The rasterizer packs
 /// 0x00RRGGBB; in little-endian DIB memory that same u32 is stored
 /// B,G,R,X, which is exactly the DIB channel order, so the value
@@ -404,6 +440,23 @@ mod tests {
         assert_eq!(dib_pixel(0xFF9F0A), 0xFF9F0A);
         assert_eq!(dib_pixel(0x0A84FF), 0x0A84FF);
         assert_eq!(dib_pixel(0x64D2FF), 0x64D2FF); // memory cyan
+    }
+
+    #[test]
+    fn uptime_compact() {
+        assert_eq!(format_uptime(0), "0m");
+        assert_eq!(format_uptime(45 * 60_000), "45m");
+        assert_eq!(format_uptime((3 * 60 + 12) * 60_000), "3h 12m");
+        assert_eq!(format_uptime((2 * 24 * 60 + 4 * 60 + 30) * 60_000), "2d 4h");
+    }
+
+    #[test]
+    fn stats_math_exact() {
+        assert_eq!(ram_pct(16_000, 4_000), 75);
+        assert_eq!(ram_pct(0, 0), 0);
+        // idle 40, kernel 60 (incl idle), user 40: total 100, busy 60.
+        assert_eq!(cpu_pct((0, 0, 0), (40, 60, 40)), Some(60));
+        assert_eq!(cpu_pct((1, 2, 3), (1, 2, 3)), None);
     }
 
     #[test]

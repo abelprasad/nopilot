@@ -1204,9 +1204,12 @@ struct Stats {
     cpu_pct: Option<u32>,
     ram_pct: u32,
     battery_pct: Option<u8>,
+    plugged: bool,
     charging: bool,
     wifi_ssid: String,
     wifi_signal: Option<u32>,
+    bluetooth: String,
+    uptime_ms: u64,
 }
 
 fn wifi_current() -> (String, Option<u32>) {
@@ -1261,6 +1264,115 @@ fn wifi_current() -> (String, Option<u32>) {
         }
         WlanCloseHandle(handle, null_mut());
         result
+    }
+}
+
+// ---------- bluetooth: connected device label ----------
+
+#[repr(C)]
+struct BtFindRadioParams {
+    size: u32,
+}
+
+#[repr(C)]
+struct BtDeviceSearchParams {
+    size: u32,
+    return_authenticated: i32,
+    return_remembered: i32,
+    return_unknown: i32,
+    return_connected: i32,
+    issue_inquiry: i32,
+    timeout_multiplier: u8,
+    radio: HANDLE,
+}
+
+#[repr(C)]
+struct BtDeviceInfo {
+    size: u32,
+    address: u64,
+    class_of_device: u32,
+    connected: i32,
+    remembered: i32,
+    authenticated: i32,
+    last_seen: [u16; 8],
+    last_used: [u16; 8],
+    name: [u16; 248],
+}
+
+#[link(name = "bthprops")]
+extern "system" {
+    fn BluetoothFindFirstRadio(params: *const BtFindRadioParams, radio: *mut HANDLE) -> HANDLE;
+    fn BluetoothFindRadioClose(find: HANDLE) -> BOOL;
+    fn BluetoothFindFirstDevice(
+        params: *const BtDeviceSearchParams,
+        info: *mut BtDeviceInfo,
+    ) -> HANDLE;
+    fn BluetoothFindNextDevice(find: HANDLE, info: *mut BtDeviceInfo) -> BOOL;
+    fn BluetoothFindDeviceClose(find: HANDLE) -> BOOL;
+}
+
+/// Bottom-row Bluetooth label: connected device name, "N devices",
+/// "Bluetooth" when the radio is on with nothing connected, or
+/// "No BT" with no radio. No inquiry: remembered/connected only,
+/// so this never scans the air. Caller throttles to 5s.
+fn bluetooth_label() -> String {
+    unsafe {
+        let params = BtFindRadioParams {
+            size: std::mem::size_of::<BtFindRadioParams>() as u32,
+        };
+        let mut radio: HANDLE = null_mut();
+        let find_radio = BluetoothFindFirstRadio(&params, &mut radio);
+        if find_radio.is_null() {
+            return "No BT".to_string();
+        }
+        let search = BtDeviceSearchParams {
+            size: std::mem::size_of::<BtDeviceSearchParams>() as u32,
+            return_authenticated: 1,
+            return_remembered: 1,
+            return_unknown: 0,
+            return_connected: 1,
+            issue_inquiry: 0,
+            timeout_multiplier: 0,
+            radio,
+        };
+        let mut info: BtDeviceInfo = std::mem::zeroed();
+        info.size = std::mem::size_of::<BtDeviceInfo>() as u32;
+        let mut connected: Vec<String> = Vec::new();
+        let find = BluetoothFindFirstDevice(&search, &mut info);
+        if !find.is_null() {
+            loop {
+                if info.connected != 0 {
+                    let end = info
+                        .name
+                        .iter()
+                        .position(|c| *c == 0)
+                        .unwrap_or(info.name.len());
+                    let name = String::from_utf16_lossy(&info.name[..end])
+                        .trim()
+                        .to_string();
+                    connected.push(if name.is_empty() {
+                        "Bluetooth".to_string()
+                    } else {
+                        name
+                    });
+                }
+                info = std::mem::zeroed();
+                info.size = std::mem::size_of::<BtDeviceInfo>() as u32;
+                if BluetoothFindNextDevice(find, &mut info) == 0 {
+                    break;
+                }
+            }
+            BluetoothFindDeviceClose(find);
+        }
+        if !radio.is_null() {
+            CloseHandle(radio);
+        }
+        BluetoothFindRadioClose(find_radio);
+        match connected.len() {
+            0 => "Bluetooth".to_string(),
+            1 => connected.into_iter().next().unwrap(),
+            n => format!("{n} devices"),
+        }
     }
 }
 
@@ -2006,6 +2118,54 @@ pub fn selftest() -> i32 {
         Some(v) => out += &format!("brightness current: {:.0}%\n", v * 100.0),
         None => out += "brightness current: unavailable\n",
     }
+    // Stats accuracy lines: compare against Task Manager.
+    unsafe {
+        let mut mem = MEMORYSTATUSEX {
+            length: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+            memory_load: 0,
+            total_phys: 0,
+            avail_phys: 0,
+            total_page_file: 0,
+            avail_page_file: 0,
+            total_virtual: 0,
+            avail_virtual: 0,
+            avail_extended_virtual: 0,
+        };
+        if GlobalMemoryStatusEx(&mut mem) != 0 {
+            out += &format!(
+                "stats memory: {}% exact ({} / {} MiB used, dwMemoryLoad={})\n",
+                nopilot::overlay::ram_pct(mem.total_phys, mem.avail_phys),
+                (mem.total_phys - mem.avail_phys) / 1_048_576,
+                mem.total_phys / 1_048_576,
+                mem.memory_load,
+            );
+        }
+        let mut power = SYSTEM_POWER_STATUS {
+            ac_line_status: 255,
+            battery_flag: 255,
+            battery_life_percent: 255,
+            system_status_flag: 0,
+            battery_life_time: 0,
+            battery_full_life_time: 0,
+        };
+        if GetSystemPowerStatus(&mut power) != 0 {
+            out += &format!(
+                "stats battery: {}% plugged={} charging={} flag={}\n",
+                power.battery_life_percent,
+                power.ac_line_status == 1,
+                power.battery_flag & 8 != 0,
+                power.battery_flag,
+            );
+        }
+        let (ssid, signal) = wifi_current();
+        out += &format!("stats wifi: {ssid:?} signal={signal:?}\n");
+        out += &format!("stats bluetooth: {}\n", bluetooth_label());
+        out += &format!(
+            "stats uptime: {} ({} ms)\n",
+            nopilot::overlay::format_uptime(GetTickCount64()),
+            GetTickCount64(),
+        );
+    }
     out += "--- gesture trace ---\n";
     out += &gesture_trace_report();
     out += if all_ok {
@@ -2153,6 +2313,7 @@ struct State {
     // System stats, sampled only while the overlay is visible.
     stats: Stats,
     stats_at_ms: u64,
+    bt_at_ms: u64,
     cpu_prev: Option<(u64, u64, u64)>, // idle, kernel, user
     // Overlay fade-out step after disarm; 0 = not fading.
     fade_step: u8,
@@ -2196,18 +2357,14 @@ fn sample_stats(force: bool) {
             return;
         }
         st.stats_at_ms = now;
+        st.stats.uptime_ms = now;
         let (mut idle, mut kernel, mut user) = (0u64, 0u64, 0u64);
         if GetSystemTimes(&mut idle, &mut kernel, &mut user) != 0 {
-            if let Some((pi, pk, pu)) = st.cpu_prev {
-                let total = (kernel - pk) + (user - pu);
-                if total > 0 {
-                    let busy = total.saturating_sub(idle - pi);
-                    let raw = ((busy * 100) / total).min(100) as u32;
-                    st.stats.cpu_pct = Some(match st.stats.cpu_pct {
-                        Some(prev) if raw.abs_diff(prev) < 2 => prev,
-                        Some(prev) => (prev + raw) / 2,
-                        None => raw,
-                    });
+            // Raw 1s busy percent, no smoothing: the ring shows
+            // the measured value, not a lagging average.
+            if let Some(prev) = st.cpu_prev {
+                if let Some(pct) = nopilot::overlay::cpu_pct(prev, (idle, kernel, user)) {
+                    st.stats.cpu_pct = Some(pct);
                 }
             }
             st.cpu_prev = Some((idle, kernel, user));
@@ -2224,7 +2381,8 @@ fn sample_stats(force: bool) {
             avail_extended_virtual: 0,
         };
         if GlobalMemoryStatusEx(&mut mem) != 0 && mem.total_phys > 0 {
-            st.stats.ram_pct = mem.memory_load;
+            // dwMemoryLoad is documented approximate; compute exact.
+            st.stats.ram_pct = nopilot::overlay::ram_pct(mem.total_phys, mem.avail_phys);
         }
         let mut power = SYSTEM_POWER_STATUS {
             ac_line_status: 255,
@@ -2237,11 +2395,20 @@ fn sample_stats(force: bool) {
         if GetSystemPowerStatus(&mut power) != 0 {
             st.stats.battery_pct =
                 (power.battery_life_percent <= 100).then_some(power.battery_life_percent);
-            st.stats.charging = power.ac_line_status == 1;
+            // Plugged in is not charging: AC line says plugged,
+            // battery flag bit 3 (8) says actively charging.
+            st.stats.plugged = power.ac_line_status == 1;
+            st.stats.charging = power.battery_flag & 8 != 0;
         }
         let (ssid, signal) = wifi_current();
         st.stats.wifi_ssid = ssid;
         st.stats.wifi_signal = signal;
+        // Bluetooth enumeration is the slowest sample; 5s throttle
+        // even on arm, cached label shows meanwhile.
+        if st.bt_at_ms == 0 || now.saturating_sub(st.bt_at_ms) >= 5000 {
+            st.bt_at_ms = now;
+            st.stats.bluetooth = bluetooth_label();
+        }
     }
 }
 
@@ -3005,7 +3172,7 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
             cpu_pct: st.stats.cpu_pct,
             memory_pct: st.stats.ram_pct,
             battery_pct: st.stats.battery_pct,
-            charging: st.stats.charging,
+            charging: st.stats.plugged,
         };
         let (pw, ph, pixels) = nopilot::overlay::render(&ostate, scale_f);
 
@@ -3087,7 +3254,7 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
             ];
             st.font_dpi = dpi;
         }
-        let [font_name, font_name_active, font_value, font_ring, font_caption, font_wifi, font_icon, font_wifi_icon] =
+        let [font_name, font_name_active, font_value, font_ring, font_caption, _font_wifi, font_icon, font_wifi_icon] =
             st.font_cache;
 
         // Text helpers, positions in 96-DPI px. Rects get real
@@ -3206,25 +3373,50 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
             (st.stats.ram_pct.to_string(), "Memory".into(), TEXT1, TEXT2),
         ];
         if let Some(batt) = st.stats.battery_pct {
-            let low = batt <= 20 && !st.stats.charging;
+            let low = batt <= 20 && !st.stats.plugged;
             ring_labels.push((
                 batt.to_string(),
                 if st.stats.charging {
                     "Charging".into()
+                } else if st.stats.plugged {
+                    "Plugged".into()
                 } else {
                     "Battery".into()
                 },
                 if low { RED_TEXT } else { TEXT1 },
-                if st.stats.charging { GREEN } else { TEXT2 },
+                if st.stats.plugged { GREEN } else { TEXT2 },
             ));
         }
         for (i, (value, caption, vcolor, ccolor)) in ring_labels.iter().enumerate() {
             let cx = centers[i] as i32;
             draw_center(value, cx, 137, 26, font_ring, *vcolor);
-            draw_center(caption, cx, 168, 40, font_caption, *ccolor);
+            // Plugged in: bolt glyph left of the caption, group
+            // centered on the ring.
+            if i == 2 && st.stats.plugged {
+                SelectObject(mem, font_caption);
+                let mut extent = POINT::default();
+                let ct = wide(caption);
+                GetTextExtentPoint32W(mem, ct.as_ptr(), ct.len() as i32 - 1, &mut extent);
+                let text_w = (extent.x as f32 / scale_f) as i32;
+                let gx = cx - (12 + 2 + text_w) / 2;
+                draw_center("\u{E945}", gx + 6, 168, 8, font_wifi_icon, GREEN);
+                draw(
+                    caption,
+                    gx + 14,
+                    gx + 14 + 80,
+                    168,
+                    0x0,
+                    font_caption,
+                    *ccolor,
+                );
+            } else {
+                draw_center(caption, cx, 168, 40, font_caption, *ccolor);
+            }
         }
 
-        // WiFi line: strength glyph + SSID + signal, centered.
+        // Bottom row, same format three times: icon + label in
+        // columns under the rings (WiFi, Bluetooth, uptime).
+        // Labels ellipsize inside their column.
         let wifi_glyph = if st.stats.wifi_ssid.is_empty() {
             "\u{E701}"
         } else {
@@ -3235,29 +3427,35 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                 _ => "\u{E701}",
             }
         };
-        // Glyph shows strength; no signal percent (false precision).
         let wifi_text = if st.stats.wifi_ssid.is_empty() {
             "No Wi-Fi".to_string()
         } else {
             st.stats.wifi_ssid.clone()
         };
-        SelectObject(mem, font_wifi);
-        let mut extent = POINT::default();
-        let wt = wide(&wifi_text);
-        GetTextExtentPoint32W(mem, wt.as_ptr(), wt.len() as i32 - 1, &mut extent);
-        let text_w = ((extent.x as f32 / scale_f) as i32).min(220);
-        let group_w = 14 + 6 + text_w;
-        let gx = 150 - group_w / 2;
-        draw_center(wifi_glyph, gx + 7, 190, 10, font_wifi_icon, TEXT2);
-        draw(
-            &wifi_text,
-            gx + 20,
-            gx + 20 + 220,
-            190,
-            0x0,
-            font_wifi,
-            TEXT2,
-        );
+        let bt_text = if st.stats.bluetooth.is_empty() {
+            "Bluetooth".to_string()
+        } else {
+            st.stats.bluetooth.clone()
+        };
+        let bottom = [
+            (wifi_glyph, wifi_text),
+            ("\u{E702}", bt_text),
+            (
+                "\u{E823}",
+                nopilot::overlay::format_uptime(st.stats.uptime_ms),
+            ),
+        ];
+        for (i, (glyph, text)) in bottom.iter().enumerate() {
+            let cx = [63, 150, 237][i];
+            SelectObject(mem, font_caption);
+            let mut extent = POINT::default();
+            let wt = wide(text);
+            GetTextExtentPoint32W(mem, wt.as_ptr(), wt.len() as i32 - 1, &mut extent);
+            let text_w = ((extent.x as f32 / scale_f) as i32).min(64);
+            let gx = cx - (14 + 4 + text_w) / 2;
+            draw_center(glyph, gx + 7, 190, 10, font_wifi_icon, TEXT2);
+            draw(text, gx + 18, gx + 18 + 64, 190, 0x0, font_caption, TEXT2);
+        }
 
         BitBlt(hdc, 0, 0, pw as i32, ph as i32, mem, 0, 0, 0x00CC_0020); // SRCCOPY
         SelectObject(mem, old_bmp);
@@ -3694,6 +3892,7 @@ pub fn run(probe: bool) -> i32 {
             dib_h: 0,
             stats: Stats::default(),
             stats_at_ms: 0,
+            bt_at_ms: 0,
             cpu_prev: None,
             fade_step: 0,
             wmi_services: null_mut(),
