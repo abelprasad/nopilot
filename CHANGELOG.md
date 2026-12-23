@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.19
+
+- Percent signs in the circles: CPU, Memory, and Battery ring
+  values now read "7%", "78%", "80%", same as the slider percents.
+  One formatter (`ring_value_text`) with a test; the en dash stays
+  for a stat that has not sampled yet.
+- Public face: repo homepage points at the Pages site, topics
+  added, README gets CI/release/license/platform badges, the
+  overlay screenshot, and stale lines fixed (private-repo token,
+  the long-gone "Failed" label, sharing roadmap). Docs overlay
+  screenshots regenerated with the percent rings.
+
 ## 0.2.18
 
 - Bottom row, same format three times under the rings: WiFi
