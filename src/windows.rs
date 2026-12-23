@@ -459,6 +459,16 @@ extern "system" {
         len: *mut u16,
         preparsed: *const c_void,
     ) -> i32;
+    fn HidP_GetUsages(
+        ty: u32,
+        page: u16,
+        link: u16,
+        usages: *mut u16,
+        len: *mut u32,
+        preparsed: *const c_void,
+        report: *mut u8,
+        report_len: u32,
+    ) -> i32;
     fn HidP_GetUsageValue(
         ty: u32,
         page: u16,
@@ -2474,6 +2484,33 @@ fn usage_value_link(page: u16, link: u16, usage: u16, report: &mut [u8]) -> Opti
     }
 }
 
+/// Pressed button usages on a page/link collection. Tip switch
+/// (0x42) and confidence (0x47) are BUTTON usages: reading them
+/// with HidP_GetUsageValue (values only) can return
+/// USAGE_NOT_FOUND per slot, which made tip always None after
+/// the multi-slot parser landed. Buttons go through GetUsages.
+fn pressed_buttons(page: u16, link: u16, report: &mut [u8]) -> Option<Vec<u16>> {
+    let st = state();
+    if st.preparsed.is_empty() {
+        return None;
+    }
+    unsafe {
+        let mut usages = [0u16; 32];
+        let mut len = usages.len() as u32;
+        let status = HidP_GetUsages(
+            0,
+            page,
+            link,
+            usages.as_mut_ptr(),
+            &mut len,
+            st.preparsed.as_ptr() as *const c_void,
+            report.as_mut_ptr(),
+            report.len() as u32,
+        );
+        (status >= 0).then(|| usages[..len as usize].to_vec())
+    }
+}
+
 fn handle_raw_input(l: LPARAM) {
     let mut buf = [0u8; 1024];
     let mut size = buf.len() as u32;
@@ -2605,9 +2642,16 @@ fn handle_report(report: &mut [u8], size_hid: usize, count: usize) {
     let (x_range, y_range) = (st.x_range, st.y_range);
     let mut contacts: Vec<ParsedContact> = Vec::new();
     for link in links {
-        let tip = usage_value_link(0x0D, link, 0x42, report);
+        let buttons = pressed_buttons(0x0D, link, report);
+        let tip = match &buttons {
+            Some(b) => Some(u32::from(b.contains(&0x42))),
+            None => usage_value_link(0x0D, link, 0x42, report),
+        };
         let id = usage_value_link(0x0D, link, 0x51, report).unwrap_or(link as u32);
-        let confidence = usage_value_link(0x0D, link, 0x47, report);
+        let confidence = match &buttons {
+            Some(b) => Some(u32::from(b.contains(&0x47))),
+            None => usage_value_link(0x0D, link, 0x47, report),
+        };
         let x =
             usage_value_link(0x01, link, 0x30, report).map(|v| normalize(v, x_range.0, x_range.1));
         let y =
@@ -2623,6 +2667,34 @@ fn handle_report(report: &mut [u8], size_hid: usize, count: usize) {
             x,
             y,
         });
+    }
+    // Rollback-safe fallback: if slot parsing produced no
+    // positioned contact (link collections differ on some
+    // firmware), fall back to the pre-0.2.5 legacy parse
+    // (first X/Y/tip, link 0) so sliders never go dead.
+    if !contacts.iter().any(|c| c.x.is_some() && c.y.is_some()) {
+        let x = usage_value(0x01, 0x30, report).map(|v| normalize(v, x_range.0, x_range.1));
+        let y = usage_value(0x01, 0x31, report).map(|v| normalize(v, y_range.0, y_range.1));
+        if x.is_some() && y.is_some() {
+            let buttons = pressed_buttons(0x0D, 0, report);
+            let tip = match &buttons {
+                Some(b) => Some(u32::from(b.contains(&0x42))),
+                None => usage_value(0x0D, 0x42, report),
+            };
+            if state().machine.armed || state().probe {
+                trace_line(format!(
+                    "parse-fallback legacy link=0 tip={tip:?} x={x:?} y={y:?}"
+                ));
+            }
+            contacts.push(ParsedContact {
+                link: 0,
+                id: 0,
+                tip,
+                confidence: None,
+                x,
+                y,
+            });
+        }
     }
     // Order inside one report: the bound contact's lift first,
     // then fingers down, then other lifts. A lift+regrab in the
@@ -3280,7 +3352,7 @@ fn tray_menu(hwnd: HWND) {
                 PAUSED.store(st.paused, SeqCst);
                 if st.paused {
                     ARMED.store(false, SeqCst);
-                    unsafe { ClipCursor(null()) };
+                    ClipCursor(null());
                     let e = st.machine.disarm();
                     apply(e);
                 }
