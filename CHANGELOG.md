@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.11
+
+- Stats kept simple: compact overlay unchanged (CPU, Memory,
+  Charging/Battery, WiFi). Detailed top bezel removes redundant
+  Memory and Power rows and keeps only the unique Uptime row.
+
 ## 0.2.10
 
 - Continuity refined: a same-ID position teleport (missed lift,
@@ -9,10 +15,8 @@
   continuous without drift, and the gesture trace records
   re-anchor counts. Regrab anywhere continues from the current
   level; only travel after the regrab counts.
-- Stats simplified: compact overlay shows only CPU, RAM, battery,
-  WiFi. The top bezel no longer repeats memory, power, or uptime;
-  it shows only unique detail: temperature, network throughput,
-  and top process by memory, sampled only while expanded.
+- Stats simplified in 0.2.11: compact unchanged, detailed bezel
+  keeps only Uptime.
 
 ## 0.2.9
 

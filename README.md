@@ -45,7 +45,7 @@ and offers restart. While the repo is private it needs a token in
 1. Hold the Copilot key. A small overlay shows brightness and volume.
 2. Slide a finger along the left edge for brightness, right edge for volume.
 3. The overlay also shows CPU, RAM, battery, and WiFi; hover the
-   top-center of the pad for temperature, network, and top process.
+   top-center of the pad for the detailed stats bezel.
    Control is relative: the level moves by how far your finger travels,
    so grabbing mid-edge never jumps.
 3. Release. Cursor returns to where it was, clicks work again.
