@@ -155,6 +155,15 @@ impl Machine {
         Effect::Disarmed
     }
 
+    /// Finger lifted, with or without a final position. Precision
+    /// TouchPad lift reports often carry no X/Y at all; the shell
+    /// calls this so a regrab at the opposite end of the pad starts
+    /// a fresh relative slide instead of continuing the old one
+    /// with a full-pad delta (the clutch restart jump).
+    pub fn lift(&mut self) {
+        self.slide = None;
+    }
+
     /// Feed one contact. `levels` are the current (brightness, volume).
     pub fn contact(&mut self, c: Contact, levels: (f32, f32), cfg: &Config) -> Effect {
         if !self.armed {
@@ -164,19 +173,33 @@ impl Machine {
             self.slide = None;
             return Effect::None;
         }
+        let level_of = |edge: Edge| match edge {
+            Edge::Brightness => levels.0,
+            Edge::Volume => levels.1,
+        };
         match self.slide {
             None => match edge_at(c.x, cfg) {
                 Some(edge) => {
-                    let level = match edge {
-                        Edge::Brightness => levels.0,
-                        Edge::Volume => levels.1,
-                    };
+                    let level = level_of(edge);
                     self.slide = Some(Slide::new(edge, c, level));
                     Effect::SetLevel(edge, level)
                 }
                 None => Effect::None,
             },
             Some(mut slide) => {
+                // Side switch: finger crossed into the opposite edge
+                // strip without lifting. Switch the active edge and
+                // re-anchor at the current y with that edge's current
+                // level, so neither level jumps and the new edge
+                // slides relative from here. Drifting through the
+                // center keeps the grabbed edge.
+                if let Some(other) = edge_at(c.x, cfg) {
+                    if other != slide.edge {
+                        let level = level_of(other);
+                        self.slide = Some(Slide::new(other, c, level));
+                        return Effect::SetLevel(other, level);
+                    }
+                }
                 let level = slide.update(c.y, cfg);
                 self.slide = Some(slide);
                 Effect::SetLevel(slide.edge, level)
@@ -445,6 +468,100 @@ mod tests {
             Effect::SetLevel(Edge::Volume, 1.0)
         );
         match m.contact(at(1.0, true), (0.5, 1.0), &cfg()) {
+            Effect::SetLevel(Edge::Volume, v) => assert!((v - 0.9).abs() < 1e-6),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn side_switch_without_lift_changes_edge_no_jump() {
+        // Grab left (brightness), slide, cross to the right strip
+        // still touching: active edge becomes volume at its current
+        // level, then slides relative. Brightness is not touched by
+        // the crossing. Same back to the left.
+        let mut m = Machine::default();
+        m.arm();
+        let at = |x: f32, y: f32| Contact { x, y, tip: true };
+        // Brightness 0.5, volume 0.3. Grab left at y=0.5, slide up
+        // 0.2: brightness 0.7.
+        assert_eq!(
+            m.contact(at(0.05, 0.5), (0.5, 0.3), &cfg()),
+            Effect::SetLevel(Edge::Brightness, 0.5)
+        );
+        match m.contact(at(0.05, 0.3), (0.5, 0.3), &cfg()) {
+            Effect::SetLevel(Edge::Brightness, v) => assert!((v - 0.7).abs() < 1e-6),
+            other => panic!("unexpected {other:?}"),
+        }
+        // Drift through the center: still brightness, relative.
+        match m.contact(at(0.5, 0.25), (0.7, 0.3), &cfg()) {
+            Effect::SetLevel(Edge::Brightness, v) => assert!((v - 0.75).abs() < 1e-6),
+            other => panic!("unexpected {other:?}"),
+        }
+        // Enter the right strip at the same y: switch to volume at
+        // its current 0.3, no jump on either level.
+        assert_eq!(
+            m.contact(at(0.95, 0.25), (0.75, 0.3), &cfg()),
+            Effect::SetLevel(Edge::Volume, 0.3),
+            "crossing to the right strip must switch to volume"
+        );
+        // Slide up 0.2 on the right: volume 0.5 relative from switch.
+        match m.contact(at(0.95, 0.05), (0.75, 0.3), &cfg()) {
+            Effect::SetLevel(Edge::Volume, v) => assert!((v - 0.5).abs() < 1e-6),
+            other => panic!("unexpected {other:?}"),
+        }
+        // Cross back left: brightness resumes at its current 0.75.
+        assert_eq!(
+            m.contact(at(0.05, 0.05), (0.75, 0.5), &cfg()),
+            Effect::SetLevel(Edge::Brightness, 0.75)
+        );
+        match m.contact(at(0.05, 0.15), (0.75, 0.5), &cfg()) {
+            Effect::SetLevel(Edge::Brightness, v) => assert!((v - 0.65).abs() < 1e-6),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn lift_without_position_then_regrab_continues() {
+        // Real PTP lift reports may carry no X/Y: shell calls lift().
+        // Regrab at the opposite end must continue from the current
+        // level, both directions, never restart.
+        let mut m = Machine::default();
+        m.arm();
+        let at = |y: f32| Contact {
+            x: 0.95,
+            y,
+            tip: true,
+        };
+        // Volume 0.3, drag to bottom clamp 0, lift (no position),
+        // regrab at top: still 0, drag up leaves 0 by travel only.
+        m.contact(at(0.5), (0.5, 0.3), &cfg());
+        assert_eq!(
+            m.contact(at(1.0), (0.5, 0.3), &cfg()),
+            Effect::SetLevel(Edge::Volume, 0.0)
+        );
+        m.lift();
+        assert!(m.slide.is_none());
+        assert_eq!(
+            m.contact(at(0.0), (0.5, 0.0), &cfg()),
+            Effect::SetLevel(Edge::Volume, 0.0)
+        );
+        // Vice versa at the top clamp: level 1, lift, regrab at
+        // bottom, drag down leaves 1 by travel only.
+        m.lift();
+        assert_eq!(
+            m.contact(at(1.0), (0.5, 1.0), &cfg()),
+            Effect::SetLevel(Edge::Volume, 1.0)
+        );
+        match m.contact(at(0.9), (0.5, 1.0), &cfg()) {
+            Effect::SetLevel(Edge::Volume, v) => assert!((v - 1.0).abs() < 1e-6),
+            other => panic!("unexpected {other:?}"),
+        }
+        m.lift();
+        assert_eq!(
+            m.contact(at(0.0), (0.5, 1.0), &cfg()),
+            Effect::SetLevel(Edge::Volume, 1.0)
+        );
+        match m.contact(at(0.1), (0.5, 1.0), &cfg()) {
             Effect::SetLevel(Edge::Volume, v) => assert!((v - 0.9).abs() < 1e-6),
             other => panic!("unexpected {other:?}"),
         }
