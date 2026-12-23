@@ -1092,7 +1092,7 @@ fn probe_audio_endpoints() {
 // ---------- system stats (sampled only while overlay visible) ----------
 //
 // Compact row in the armed overlay: CPU, RAM, battery, WiFi.
-// Finger on the top-center of the pad expands a detailed bezel.
+// Compact overlay only: no expanded detail rows.
 // Sampling happens on arm and at most once a second while armed
 // (timer exists only while armed); idle cost stays zero. No
 // threads, no polling, raw Win32 + WLAN API.
@@ -1150,10 +1150,6 @@ struct Stats {
     charging: bool,
     wifi_ssid: String,
     wifi_signal: Option<u32>,
-    // Detailed bezel only unique row. Compact already covers
-    // CPU, memory, charging/battery, and WiFi.
-    uptime_h: u64,
-    uptime_m: u64,
 }
 
 fn wifi_current() -> (String, Option<u32>) {
@@ -2039,8 +2035,6 @@ struct State {
     stats: Stats,
     stats_at_ms: u64,
     cpu_prev: Option<(u64, u64, u64)>, // idle, kernel, user
-    // Finger on top-center of the pad: detailed bezel expanded.
-    bezel: bool,
     // Overlay fade-out step after disarm; 0 = not fading.
     fade_step: u8,
     // Cached WMI connection for the brightness fallback.
@@ -2073,7 +2067,7 @@ fn state() -> &'static mut State {
     unsafe { (*addr_of_mut!(STATE)).as_mut().expect("state") }
 }
 
-/// Sample compact CPU/memory/battery/WiFi, plus uptime. Called on arm and at most
+/// Sample compact CPU/memory/battery/WiFi. Called on arm and at most
 /// once a second while armed; never while idle.
 fn sample_stats(force: bool) {
     let st = state();
@@ -2124,21 +2118,17 @@ fn sample_stats(force: bool) {
         let (ssid, signal) = wifi_current();
         st.stats.wifi_ssid = ssid;
         st.stats.wifi_signal = signal;
-        let up = now / 1000;
-        st.stats.uptime_h = up / 3600;
-        st.stats.uptime_m = (up % 3600) / 60;
     }
 }
 
-/// Resize the overlay for compact (sliders + stats row) or the
-/// detailed top bezel. Width fixed; height is the only change.
+/// Compact overlay only: fixed 280x200, sliders + stats row.
 fn resize_overlay() {
     let st = state();
     if st.overlay.is_null() {
         return;
     }
     let screen_w = unsafe { GetSystemMetrics(0) };
-    let height = if st.bezel { 244 } else { 200 };
+    let height = 200;
     unsafe {
         // SWP_NOZORDER | SWP_NOACTIVATE
         SetWindowPos(
@@ -2177,7 +2167,6 @@ fn apply(effect: Effect) {
         Effect::Armed => unsafe {
             st.fade_step = 0;
             st.active_edge = None;
-            st.bezel = false;
             sample_stats(true);
             if !st.overlay.is_null() {
                 KillTimer(st.overlay, 1);
@@ -2222,7 +2211,6 @@ fn apply(effect: Effect) {
             ));
             save_gesture_trace();
             st.active_edge = None;
-            st.bezel = false;
             if !st.overlay.is_null() {
                 KillTimer(st.overlay, 2);
             }
@@ -2646,14 +2634,6 @@ fn handle_report(report: &mut [u8], size_hid: usize, count: usize) {
             );
         }
         if st.machine.armed {
-            let bezel = contact.y <= 0.12 && contact.x > 0.25 && contact.x < 0.75;
-            if bezel != st.bezel {
-                st.bezel = bezel;
-                if bezel {
-                    sample_stats(true);
-                }
-                resize_overlay();
-            }
             // Cursor must not move while armed: measure drift,
             // trace it, re-assert the clip on every contact.
             let mut pos = POINT::default();
@@ -2753,7 +2733,7 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
         // Apple-polished spec (Opus brainstorm + separate review,
         // ship-with-tweaks applied): neutral until touched, only
         // the active row gets color. 280x200 compact, 280x292
-        // bezel, 20px padding, MDL2 icons, stat columns, hairline.
+        // compact only, 20px padding, MDL2 icons, stat columns, hairline.
         // Raw GDI, fonts per paint, no bitmaps kept.
         let mut ps = PAINTSTRUCT {
             hdc: null_mut(),
@@ -2787,7 +2767,7 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
         const BLUE: u32 = 0x00FF_840A; // #0A84FF
         const GREEN: u32 = 0x0058_D130; // #30D158
         const RED: u32 = 0x003A_45FF; // #FF453A
-        let height = if st.bezel { 244 } else { 200 };
+        let height = 200;
         let bg = CreateSolidBrush(BG);
         let full = RECT {
             left: 0,
@@ -3000,26 +2980,6 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                 TEXT1,
                 false,
             );
-        }
-        if st.bezel {
-            let line_brush = CreateSolidBrush(LINE);
-            let hair = RECT {
-                left: scale(20),
-                top: scale(196),
-                right: scale(260),
-                bottom: scale(196) + 1,
-            };
-            FillRect(hdc, &hair, line_brush);
-            DeleteObject(line_brush);
-            let details = [(
-                "Uptime",
-                format!("{}h {:02}m", st.stats.uptime_h, st.stats.uptime_m),
-            )];
-            for (i, (label, value)) in details.iter().enumerate() {
-                let y = 204 + i as i32 * 24;
-                draw(label, 20, y, 120, y + 24, font_caption, TEXT2, false);
-                draw(value, 120, y, 260, y + 24, font_label, TEXT1, true);
-            }
         }
         DeleteObject(font_label);
         DeleteObject(font_value);
@@ -3433,7 +3393,6 @@ pub fn run(probe: bool) -> i32 {
             stats: Stats::default(),
             stats_at_ms: 0,
             cpu_prev: None,
-            bezel: false,
             fade_step: 0,
             wmi_services: null_mut(),
             wmi_method_class: null_mut(),
