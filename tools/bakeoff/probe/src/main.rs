@@ -14,7 +14,7 @@ use std::ffi::c_void;
 use std::ptr::null_mut;
 use std::time::{Duration, Instant};
 
-#[link(name = "combase")]
+#[link(name = "runtimeobject")]
 extern "system" {
     fn RoInitialize(init_type: i32) -> HRESULT;
     fn RoUninitialize();
