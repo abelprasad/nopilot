@@ -10,7 +10,7 @@
     clippy::missing_safety_doc
 )]
 
-use nopilot::now_playing::{MediaAction, PlaybackStatus};
+use nopilot::now_playing::PlaybackStatus;
 use nopilot::{normalize, Config, Contact, Edge, Effect, Machine};
 use std::ffi::c_void;
 use std::ptr::{addr_of_mut, null, null_mut};
@@ -334,6 +334,7 @@ extern "system" {
     fn CloseClipboard() -> BOOL;
     fn GetDpiForWindow(h: HWND) -> u32;
     fn SystemParametersInfoW(action: u32, param: u32, pv: *mut c_void, winini: u32) -> BOOL;
+    fn GetMessageTime() -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -2349,6 +2350,7 @@ struct State {
     // confirmation; revert status if the command fails.
     media_pending: Option<PlaybackStatus>,
     media_revert: Option<PlaybackStatus>,
+    media_tap_seq: u64,
     // Tap flash feedback: glyph/row highlight until this tick.
     // Bounded timer clears it; nothing repaints while idle.
     media_flash_until_ms: u64,
@@ -2592,6 +2594,9 @@ fn apply(effect: Effect) {
             st.media_pending = None;
             st.media_revert = None;
             st.media_flash_until_ms = 0;
+            // Never show or act on the previous arm's snapshot:
+            // dim row until the fresh sample lands.
+            st.media_snapshot = nopilot::now_playing::Snapshot::default();
             st.armed_at_ms = GetTickCount64();
             st.reduced_motion = query_reduced_motion();
             sample_stats(true);
@@ -2733,7 +2738,7 @@ fn apply(effect: Effect) {
             // the row is not showing.
             let now = unsafe { GetTickCount64() };
             let action = if st.cfg.now_playing && st.cfg.now_playing_tap {
-                MediaAction::from_displayed(st.media_snapshot.status)
+                st.media_snapshot.tap_action()
             } else {
                 None
             };
@@ -2745,8 +2750,10 @@ fn apply(effect: Effect) {
                     st.media_flash_ok = true;
                     st.media_flash_until_ms = now + 350;
                     trace_line(format!("center-tap {}", action.name()));
+                    st.media_tap_seq += 1;
+                    let seq = st.media_tap_seq;
                     if let Some(worker) = &st.media {
-                        worker.transport(st.media_generation, action);
+                        worker.transport(st.media_generation, seq, action);
                     }
                 }
                 _ => {
@@ -3012,11 +3019,15 @@ fn handle_raw_input(l: LPARAM) {
         return;
     }
     ensure_preparsed(device);
+    // Message time, not processing time: if the UI thread
+    // stalls, queued down/lift reports must not compress a
+    // long press into a tap.
+    let at_ms = unsafe { GetMessageTime() } as u32 as u64;
     // Process every report in the batch, in order. Dropping all but
     // the first loses lift/regrab transitions inside one WM_INPUT.
     for i in 0..count {
         let mut report = buf[32 + i * size_hid..32 + (i + 1) * size_hid].to_vec();
-        handle_report(&mut report, size_hid, count);
+        handle_report(&mut report, size_hid, count, at_ms);
     }
 }
 
@@ -3092,7 +3103,7 @@ fn save_gesture_trace() {
     let _ = std::fs::write(&path, report);
 }
 
-fn handle_report(report: &mut [u8], size_hid: usize, count: usize) {
+fn handle_report(report: &mut [u8], size_hid: usize, count: usize, at_ms: u64) {
     // Rollback-safe parser: the exact v0.2.4 sequence that worked
     // on Abel's Yoga (first X/Y/tip, link collection 0), plus the
     // HID contact ID so the machine can re-anchor relative on a
@@ -3109,7 +3120,13 @@ fn handle_report(report: &mut [u8], size_hid: usize, count: usize) {
     }
     let x_raw = usage_value(0x01, 0x30, report);
     let y_raw = usage_value(0x01, 0x31, report);
-    let tip = usage_value(0x0D, 0x42, report);
+    // Tip switch is a button usage. The v0.2.4 value read works
+    // at link collection 0 on the target pad; if it ever
+    // returns nothing, fall back to the button read so lift
+    // (and the tap that fires on it) still parses.
+    let tip = usage_value(0x0D, 0x42, report).or_else(|| {
+        pressed_buttons(0x0D, 0, report).map(|buttons| u32::from(buttons.contains(&0x42)))
+    });
     let id = usage_value(0x0D, 0x51, report).unwrap_or(0);
     if tip == Some(0) {
         let st = state();
@@ -3125,9 +3142,10 @@ fn handle_report(report: &mut [u8], size_hid: usize, count: usize) {
         // reports may carry stale or zero X/Y, and movement was
         // already checked on every tip-down report.
         let cfg = st.cfg;
-        let effect = st
-            .machine
-            .lift_contact(id, unsafe { GetTickCount64() }, None, &cfg);
+        let effect = st.machine.lift_contact(id, at_ms, None, &cfg);
+        if st.machine.armed && usage_value(0x0D, 0x54, report) == Some(0) {
+            st.machine.note_all_contacts_up();
+        }
         if effect == Effect::CenterTap && (st.machine.armed || st.probe) {
             trace_line(format!("center-tap lift id={id}"));
         }
@@ -3141,7 +3159,7 @@ fn handle_report(report: &mut [u8], size_hid: usize, count: usize) {
             x: normalize(xr, st.x_range.0, st.x_range.1),
             y: normalize(yr, st.y_range.0, st.y_range.1),
             tip: true,
-            at_ms: unsafe { GetTickCount64() },
+            at_ms,
         };
         if st.probe {
             println!(
@@ -3177,13 +3195,17 @@ fn handle_report(report: &mut [u8], size_hid: usize, count: usize) {
         // slide) so slider reports pay nothing extra.
         if st.machine.armed
             && (st.machine.tap.is_some()
+                || st.machine.media_locked()
                 || (st.machine.slide.is_none() && nopilot::edge_at(contact.x, &st.cfg).is_none()))
         {
             if let Some(count) = usage_value(0x0D, 0x54, report) {
                 if count >= 2 {
                     let cfg = st.cfg;
-                    st.machine.note_multi_contact(id, contact.x, &cfg);
+                    st.machine
+                        .note_multi_contact(id, contact.x, contact.at_ms, &cfg);
                     trace_line(format!("multi-contact count={count} tap cancelled"));
+                } else if count == 0 {
+                    st.machine.note_all_contacts_up();
                 }
             }
         }
@@ -4108,7 +4130,7 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                     if reply.generation != st.media_generation {
                         continue;
                     }
-                    if reply.command_failed {
+                    if reply.command_failed && reply.seq == st.media_tap_seq {
                         // Revert the optimistic glyph, flash dim.
                         // Static error strings only in the trace.
                         if let Some(revert) = st.media_revert.take() {
@@ -4125,6 +4147,11 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                             "center-tap failed: {}",
                             reply.error.unwrap_or("unknown")
                         ));
+                    }
+                    // Refresh from an earlier tap must not revert
+                    // a newer tap's optimistic glyph.
+                    if reply.seq != 0 && reply.seq < st.media_tap_seq {
+                        continue;
                     }
                     if let Some(snapshot) = reply.snapshot {
                         if let Some(err) = &reply.error {
@@ -4265,6 +4292,7 @@ pub fn run(probe: bool) -> i32 {
             media_generation: 0,
             media_pending: None,
             media_revert: None,
+            media_tap_seq: 0,
             media_flash_until_ms: 0,
             media_flash_ok: false,
             armed_at_ms: 0,

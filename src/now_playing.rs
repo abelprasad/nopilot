@@ -183,6 +183,16 @@ impl Snapshot {
         self.status == Some(PlaybackStatus::Playing)
     }
 
+    /// Tap direction for what the row actually shows. An
+    /// untitled session renders as "Nothing playing", so a tap
+    /// must not act on it even though it has a status.
+    pub fn tap_action(&self) -> Option<MediaAction> {
+        if self.title.is_empty() {
+            return None;
+        }
+        MediaAction::from_displayed(self.status)
+    }
+
     /// Fold a refresh snapshot in after a tap. While an
     /// optimistic glyph is pending confirmation, a refresh that
     /// still shows the old status updates title/artist/count
@@ -197,10 +207,16 @@ impl Snapshot {
         pending: Option<PlaybackStatus>,
         final_refresh: bool,
     ) {
+        // Only keep the optimistic glyph when the refresh is
+        // still the same displayed session; a pick switch to
+        // another player takes its real status with its title,
+        // never the old session's glyph.
         let keep_glyph = !final_refresh
             && pending.is_some()
             && incoming.status.is_some()
-            && incoming.status != pending;
+            && incoming.status != pending
+            && incoming.title == self.title
+            && incoming.source_label == self.source_label;
         let glyph = self.status;
         *self = incoming;
         if keep_glyph {
@@ -397,6 +413,21 @@ mod tests {
             MediaAction::Play.optimistic_status(),
             PlaybackStatus::Playing
         );
+        // Untitled session shows "Nothing playing": no tap action
+        // even while it reports Playing.
+        let untitled = Snapshot {
+            status: Some(PlaybackStatus::Playing),
+            session_count: 1,
+            ..Snapshot::default()
+        };
+        assert_eq!(untitled.tap_action(), None);
+        let titled = Snapshot {
+            title: "Song".into(),
+            status: Some(PlaybackStatus::Playing),
+            session_count: 1,
+            ..Snapshot::default()
+        };
+        assert_eq!(titled.tap_action(), Some(MediaAction::Pause));
     }
 
     #[test]
@@ -429,6 +460,28 @@ mod tests {
         };
         snap.reconcile(confirmed, Some(PlaybackStatus::Paused), false);
         assert_eq!(snap.status, Some(PlaybackStatus::Paused));
+        // Pick switching to another player mid-pending takes
+        // that player's real status, not the optimistic glyph.
+        let mut snap = Snapshot {
+            title: "Song".into(),
+            status: Some(PlaybackStatus::Paused),
+            source_label: "Spotify".into(),
+            session_count: 2,
+            ..Snapshot::default()
+        };
+        snap.reconcile(
+            Snapshot {
+                title: "Video".into(),
+                status: Some(PlaybackStatus::Playing),
+                source_label: "Brave".into(),
+                session_count: 2,
+                ..Snapshot::default()
+            },
+            Some(PlaybackStatus::Paused),
+            false,
+        );
+        assert_eq!(snap.status, Some(PlaybackStatus::Playing));
+        assert_eq!(snap.title, "Video");
         // Session vanishing mid-pending wins immediately.
         snap.reconcile(Snapshot::default(), Some(PlaybackStatus::Paused), false);
         assert_eq!(snap.status, None);

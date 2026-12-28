@@ -77,6 +77,10 @@ pub enum Command {
     /// a previous arm can never act on a new arm's session.
     Transport {
         generation: u64,
+        /// Tap sequence, echoed in replies so a late failure
+        /// from an earlier tap cannot revert a newer tap's
+        /// optimistic glyph.
+        seq: u64,
         action: MediaAction,
     },
     /// Release session objects; worker stays parked.
@@ -86,6 +90,8 @@ pub enum Command {
 
 pub struct Reply {
     pub generation: u64,
+    /// Tap sequence this reply belongs to; 0 for plain samples.
+    pub seq: u64,
     /// Fresh snapshot, or None for a bare command result.
     pub snapshot: Option<Snapshot>,
     /// Error text for the log only; a static string, never
@@ -127,10 +133,12 @@ impl MediaWorker {
 
     /// Queue an explicit play/pause. Returns immediately; the
     /// hook and UI threads never wait on WinRT.
-    pub fn transport(&self, generation: u64, action: MediaAction) {
-        let _ = self
-            .commands
-            .send(Command::Transport { generation, action });
+    pub fn transport(&self, generation: u64, seq: u64, action: MediaAction) {
+        let _ = self.commands.send(Command::Transport {
+            generation,
+            seq,
+            action,
+        });
     }
 
     pub fn release(&self) {
@@ -179,6 +187,7 @@ fn worker_loop(commands: Receiver<Command>, replies: Sender<Reply>, notify_hwnd:
                 let (snapshot, error) = sample(&mut manager, &mut displayed, init_hr);
                 send(Reply {
                     generation,
+                    seq: 0,
                     snapshot: Some(snapshot),
                     error,
                     command_failed: false,
@@ -187,11 +196,13 @@ fn worker_loop(commands: Receiver<Command>, replies: Sender<Reply>, notify_hwnd:
             }
             Command::Transport {
                 generation: tap_generation,
+                seq,
                 action,
             } => {
                 let result = transport(&displayed, generation, tap_generation, action, init_hr);
                 send(Reply {
                     generation: tap_generation,
+                    seq,
                     snapshot: None,
                     error: result.err(),
                     command_failed: result.is_err(),
@@ -203,6 +214,18 @@ fn worker_loop(commands: Receiver<Command>, replies: Sender<Reply>, notify_hwnd:
                 // disarm) interrupts the wait at once.
                 let started = Instant::now();
                 for (i, at_ms) in [150u64, 400, 900].into_iter().enumerate() {
+                    // A sample can overrun the next deadline;
+                    // still let a queued command interrupt.
+                    match commands.try_recv() {
+                        Ok(cmd) => {
+                            next = Some(cmd);
+                            continue 'outer;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            break 'outer;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    }
                     let deadline = started + Duration::from_millis(at_ms);
                     let wait = deadline.saturating_duration_since(Instant::now());
                     if !wait.is_zero() {
@@ -220,6 +243,7 @@ fn worker_loop(commands: Receiver<Command>, replies: Sender<Reply>, notify_hwnd:
                     let (snapshot, error) = sample(&mut manager, &mut displayed, init_hr);
                     send(Reply {
                         generation: tap_generation,
+                        seq,
                         snapshot: Some(snapshot),
                         error,
                         command_failed: false,
@@ -443,21 +467,23 @@ fn await_op(op: &Com, cap_ms: u64) -> Result<Com, &'static str> {
 /// Await an operation whose result is a WinRT boolean
 /// (TryPlayAsync / TryPauseAsync). The generated vtable slot
 /// is flattened to a pointer result; the real ABI writes one
-/// boolean byte, so the result slot is a bool, never a Com
-/// that would Release a 0/1 "pointer" on drop.
+/// boolean byte, so the result slot is a u8 compared against
+/// zero, never a Com that would Release a 0/1 "pointer" on
+/// drop and never a Rust bool a nonconforming provider could
+/// fill with an invalid byte.
 fn await_op_bool(op: &Com, cap_ms: u64) -> Result<bool, &'static str> {
     await_status(op, cap_ms)?;
-    let mut out = false;
+    let mut out: u8 = 0;
     let hr = unsafe {
         (op.vtbl::<IAsyncOperation_Vtbl>().GetResults)(
             op.0,
-            &mut out as *mut bool as *mut *mut c_void,
+            &mut out as *mut u8 as *mut *mut c_void,
         )
     };
     if hr < 0 {
         return Err("GetResults failed");
     }
-    Ok(out)
+    Ok(out != 0)
 }
 
 fn request_manager() -> Result<Com, &'static str> {

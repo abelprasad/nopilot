@@ -268,12 +268,22 @@ pub struct Machine {
     pub armed: bool,
     pub slide: Option<Slide>,
     pub tap: Option<CenterTap>,
-    /// Contacts locked out of media (and sliders) until they
-    /// lift: a cancelled tap's finger, plus any second finger
-    /// that touched while it was down. Two contacts never mean
-    /// media, and a cancelled contact drifting into an edge
-    /// must not turn into a slider mid-touch.
-    tap_blocked: Vec<u32>,
+    /// Contacts locked out until they lift, with the tick they
+    /// were locked: a cancelled tap's finger, plus any second
+    /// finger that touched while it was down. Two contacts
+    /// never mean media, and a cancelled contact drifting into
+    /// an edge must not turn into a slider mid-touch. Locks
+    /// expire after a second so a missed lift report can never
+    /// leave the sliders dead for the rest of the arm.
+    tap_blocked: Vec<(u32, u64)>,
+    /// A second finger cancelled a tap in the core: no new tap
+    /// until every locked contact has lifted.
+    media_locked: bool,
+    /// The shell saw HID contact count above one: the second
+    /// finger's ID may never be parsed, so media stays locked
+    /// until the shell reports all contacts up (or a 2 s
+    /// safety expiry, if that report never comes).
+    multi_lock_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -297,8 +307,7 @@ impl Machine {
             return Effect::None;
         }
         self.armed = true;
-        self.tap = None;
-        self.tap_blocked.clear();
+        self.clear_tap_locks();
         Effect::Armed
     }
 
@@ -310,8 +319,7 @@ impl Machine {
         self.slide = None;
         // A tap still down at disarm is cancelled, never fired
         // late when the finger lifts after the key is released.
-        self.tap = None;
-        self.tap_blocked.clear();
+        self.clear_tap_locks();
         Effect::Disarmed
     }
 
@@ -322,8 +330,30 @@ impl Machine {
     /// with a full-pad delta (the clutch restart jump).
     pub fn lift(&mut self) {
         self.slide = None;
+        self.clear_tap_locks();
+    }
+
+    fn clear_tap_locks(&mut self) {
         self.tap = None;
         self.tap_blocked.clear();
+        self.media_locked = false;
+        self.multi_lock_at_ms = None;
+    }
+
+    /// Media locked out by a multi-contact report; the shell
+    /// keeps reading contact count while this is set so it can
+    /// report all-contacts-up.
+    pub fn media_locked(&self) -> bool {
+        self.media_locked || self.multi_lock_at_ms.is_some()
+    }
+
+    /// Shell saw contact count zero: every finger is up, media
+    /// unlocks. Sliders were never locked by this.
+    pub fn note_all_contacts_up(&mut self) {
+        self.multi_lock_at_ms = None;
+        if self.tap_blocked.is_empty() {
+            self.media_locked = false;
+        }
     }
 
     /// The shell saw a second contact in the same report (HID
@@ -332,21 +362,59 @@ impl Machine {
     /// contacts out until they lift. Edge slides are untouched:
     /// two fingers never mean media, but slider continuity is
     /// the older, device-proven behavior and stays as it was.
-    pub fn note_multi_contact(&mut self, id: u32, x: f32, cfg: &Config) {
+    pub fn note_multi_contact(&mut self, id: u32, x: f32, at_ms: u64, cfg: &Config) {
         if !self.armed || self.slide.is_some() {
             return;
         }
         if let Some(tap) = self.tap.take() {
-            self.block_tap(tap.contact_id);
-            self.block_tap(id);
+            self.block_tap(tap.contact_id, at_ms);
+            self.block_tap(id, at_ms);
+            self.multi_lock_at_ms = Some(at_ms);
         } else if edge_at(x, cfg).is_none() {
-            self.block_tap(id);
+            self.block_tap(id, at_ms);
+            self.multi_lock_at_ms = Some(at_ms);
         }
     }
 
-    fn block_tap(&mut self, id: u32) {
-        if !self.tap_blocked.contains(&id) {
-            self.tap_blocked.push(id);
+    fn block_tap(&mut self, id: u32, at_ms: u64) {
+        if let Some(entry) = self.tap_blocked.iter_mut().find(|(b, _)| *b == id) {
+            entry.1 = at_ms;
+        } else {
+            self.tap_blocked.push((id, at_ms));
+        }
+    }
+
+    fn is_blocked(&self, id: u32) -> bool {
+        self.tap_blocked.iter().any(|(b, _)| *b == id)
+    }
+
+    /// Drop locks older than a second: that finger lifted and
+    /// the report was missed, or it is a regrab. Either way it
+    /// must not deaden the pad. The shell multi-contact lock
+    /// gets two seconds, since it waits for an all-up report.
+    fn prune_tap_locks(&mut self, at_ms: u64) {
+        if at_ms == 0 {
+            return;
+        }
+        self.tap_blocked
+            .retain(|(_, since)| *since == 0 || at_ms < *since || at_ms - *since < 1000);
+        if self.tap_blocked.is_empty() && self.multi_lock_at_ms.is_none() {
+            self.media_locked = false;
+        }
+        if let Some(since) = self.multi_lock_at_ms {
+            if since > 0 && at_ms >= since && at_ms - since >= 2000 {
+                self.multi_lock_at_ms = None;
+                if self.tap_blocked.is_empty() {
+                    self.media_locked = false;
+                }
+            }
+        }
+    }
+
+    fn unblock(&mut self, id: u32) {
+        self.tap_blocked.retain(|(blocked, _)| *blocked != id);
+        if self.tap_blocked.is_empty() && self.multi_lock_at_ms.is_none() {
+            self.media_locked = false;
         }
     }
 
@@ -365,12 +433,14 @@ impl Machine {
         cfg: &Config,
     ) -> Effect {
         self.slide = None;
-        self.tap_blocked.retain(|&blocked| blocked != id);
+        self.prune_tap_locks(at_ms);
+        self.unblock(id);
         let Some(tap) = self.tap.take() else {
             return Effect::None;
         };
         if tap.contact_id != id {
-            self.block_tap(tap.contact_id);
+            self.block_tap(tap.contact_id, at_ms);
+            self.media_locked = true;
             return Effect::None;
         }
         if self.tap_accepted(&tap, at_ms, pos, cfg) {
@@ -424,7 +494,7 @@ impl Machine {
             if self.slide.map(|s| s.contact_id) == Some(c.id) {
                 self.slide = None;
             }
-            self.tap_blocked.retain(|&blocked| blocked != c.id);
+            self.unblock(c.id);
             if let Some(tap) = self.tap {
                 if tap.contact_id == c.id {
                     self.tap = None;
@@ -444,42 +514,58 @@ impl Machine {
                 // No slide alive: this contact is a tap candidate,
                 // a slider grab, or locked out. A locked-out
                 // contact (cancelled tap, second finger) starts
-                // nothing until it lifts, and any new contact
-                // while one is locked out joins the lockout:
-                // two contacts down never mean media or a slider
-                // grab the first finger did not intend.
-                if self.tap_blocked.contains(&c.id) {
-                    return Effect::None;
-                }
-                if !self.tap_blocked.is_empty() {
-                    self.block_tap(c.id);
+                // nothing until it lifts or its lock expires.
+                // Edge grabs by a fresh contact always work, so
+                // a missed lift can never deaden the sliders;
+                // center contacts join the lockout instead, two
+                // contacts down never mean media.
+                self.prune_tap_locks(c.at_ms);
+                if self.is_blocked(c.id) {
                     return Effect::None;
                 }
                 if let Some(tap) = self.tap {
+                    let tap_age = c.at_ms.saturating_sub(tap.start_ms);
                     if c.id != tap.contact_id {
-                        // Second finger, or the contact ID changed
-                        // mid-tap. Cancel and lock both out.
-                        self.tap = None;
-                        self.block_tap(tap.contact_id);
-                        self.block_tap(c.id);
-                        return Effect::None;
+                        if tap_age >= 1000 {
+                            // Tap finger lifted long ago and the
+                            // report was missed: this is a fresh
+                            // contact, fall through to grab/tap.
+                            self.tap = None;
+                        } else {
+                            // Second finger, or the contact ID
+                            // changed mid-tap. Cancel, lock both
+                            // out, media locked until all lift.
+                            self.tap = None;
+                            self.block_tap(tap.contact_id, c.at_ms);
+                            self.block_tap(c.id, c.at_ms);
+                            self.media_locked = true;
+                            return Effect::None;
+                        }
+                    } else {
+                        // Same contact, still down. Drift into an
+                        // edge strip, travel past the tap
+                        // threshold, a dwell (Window map's
+                        // reservation), or an untrustworthy clock
+                        // each cancel the tap and lock the
+                        // contact out until lift, so it cannot
+                        // become a slider or restart as a tap. A
+                        // second later it is a regrab after a
+                        // missed lift: fall through and grab.
+                        if tap_age >= 1000 && edge_at(c.x, cfg).is_some() {
+                            self.tap = None;
+                        } else {
+                            if edge_at(c.x, cfg).is_some()
+                                || c.at_ms == 0
+                                || c.at_ms < tap.start_ms
+                                || tap_age >= TAP_DWELL_MS
+                                || tap.moved_too_far(c.x, c.y, cfg)
+                            {
+                                self.tap = None;
+                                self.block_tap(c.id, c.at_ms);
+                            }
+                            return Effect::None;
+                        }
                     }
-                    // Same contact, still down. Drift into an
-                    // edge strip, travel past the tap threshold,
-                    // a dwell (Window map's reservation), or an
-                    // untrustworthy clock each cancel the tap
-                    // and lock the contact out until lift, so it
-                    // cannot become a slider or restart as a tap.
-                    if edge_at(c.x, cfg).is_some()
-                        || c.at_ms == 0
-                        || c.at_ms < tap.start_ms
-                        || c.at_ms - tap.start_ms >= TAP_DWELL_MS
-                        || tap.moved_too_far(c.x, c.y, cfg)
-                    {
-                        self.tap = None;
-                        self.block_tap(c.id);
-                    }
-                    return Effect::None;
                 }
                 match edge_at(c.x, cfg) {
                     Some(edge) => {
@@ -490,10 +576,14 @@ impl Machine {
                     }
                     None => {
                         // Center contacts never become sliders.
-                        // They pend as a tap when media is on and
-                        // the clock is real; otherwise the center
-                        // stays ignored, exactly as before.
-                        if cfg.now_playing && cfg.now_playing_tap && c.at_ms > 0 {
+                        // They pend as a tap when media is on, the
+                        // clock is real, and media is not locked
+                        // by a second finger; otherwise the
+                        // center stays ignored, exactly as before.
+                        if self.media_locked() || !self.tap_blocked.is_empty() {
+                            self.block_tap(c.id, c.at_ms);
+                            self.media_locked = true;
+                        } else if cfg.now_playing && cfg.now_playing_tap && c.at_ms > 0 {
                             self.tap = Some(CenterTap {
                                 contact_id: c.id,
                                 start_x: c.x,
@@ -527,7 +617,7 @@ impl Machine {
                             // finger, never a clean tap start.
                             // Lock it out until it lifts.
                             self.slide = None;
-                            self.block_tap(c.id);
+                            self.block_tap(c.id, c.at_ms);
                             Effect::None
                         }
                     };
@@ -1418,20 +1508,65 @@ mod tests {
         let mut m = Machine::default();
         m.arm();
         m.contact(tap_at(1, 0.5, 0.5, true, 1000), (0.5, 0.5), &cfg);
-        m.note_multi_contact(1, 0.5, &cfg);
+        m.note_multi_contact(1, 0.5, 1050, &cfg);
         assert!(m.tap.is_none());
         assert_eq!(m.lift_contact(1, 1100, None, &cfg), Effect::None);
+        // The second finger was never parsed, so media stays
+        // locked after the first lift: its staggered lift must
+        // not read as a fresh tap. All-contacts-up unlocks.
+        m.contact(tap_at(2, 0.5, 0.5, true, 1150), (0.5, 0.5), &cfg);
+        assert!(m.tap.is_none(), "staggered second finger must not tap");
+        assert_eq!(m.lift_contact(2, 1250, None, &cfg), Effect::None);
+        m.note_all_contacts_up();
+        m.contact(tap_at(3, 0.5, 0.5, true, 2000), (0.5, 0.5), &cfg);
+        assert_eq!(m.lift_contact(3, 2100, None, &cfg), Effect::CenterTap);
         // Edge slide with a second finger down keeps sliding:
         // multi-contact only locks media out.
         assert_eq!(
-            m.contact(tap_at(2, 0.95, 0.5, true, 2000), (0.5, 0.5), &cfg),
+            m.contact(tap_at(4, 0.95, 0.5, true, 3000), (0.5, 0.5), &cfg),
             Effect::SetLevel(Edge::Volume, 0.5)
         );
-        m.note_multi_contact(2, 0.95, &cfg);
-        match m.contact(tap_at(2, 0.95, 0.4, true, 2100), (0.5, 0.5), &cfg) {
+        m.note_multi_contact(4, 0.95, 3050, &cfg);
+        match m.contact(tap_at(4, 0.95, 0.4, true, 3100), (0.5, 0.5), &cfg) {
             Effect::SetLevel(Edge::Volume, v) => assert!(v > 0.5),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn missed_lift_never_deadens_sliders() {
+        // Review finding: if lift reports never parse, a pending
+        // or cancelled tap must not lock the sliders for the
+        // rest of the arm.
+        let cfg = Config::default();
+        let mut m = Machine::default();
+        m.arm();
+        // Center touch, lift missed, same finger grabs the edge
+        // a second later: slider works.
+        m.contact(tap_at(1, 0.5, 0.5, true, 1000), (0.5, 0.5), &cfg);
+        assert_eq!(
+            m.contact(tap_at(1, 0.95, 0.5, true, 2100), (0.5, 0.5), &cfg),
+            Effect::SetLevel(Edge::Volume, 0.5)
+        );
+        m.lift();
+        // Cancelled tap (dwell), lift missed, edge grab after
+        // the lock expires: slider works.
+        m.contact(tap_at(1, 0.5, 0.5, true, 3000), (0.5, 0.5), &cfg);
+        m.contact(tap_at(1, 0.5, 0.5, true, 3400), (0.5, 0.5), &cfg);
+        assert!(m.tap.is_none());
+        assert_eq!(
+            m.contact(tap_at(1, 0.95, 0.5, true, 4500), (0.5, 0.5), &cfg),
+            Effect::SetLevel(Edge::Volume, 0.5)
+        );
+        m.lift();
+        // Fresh edge contact while a cancelled center contact
+        // is still locked: slider grabs immediately.
+        m.contact(tap_at(1, 0.5, 0.5, true, 5000), (0.5, 0.5), &cfg);
+        m.contact(tap_at(1, 0.54, 0.5, true, 5050), (0.5, 0.5), &cfg);
+        assert_eq!(
+            m.contact(tap_at(2, 0.05, 0.5, true, 5100), (0.5, 0.5), &cfg),
+            Effect::SetLevel(Edge::Brightness, 0.5)
+        );
     }
 
     #[test]
