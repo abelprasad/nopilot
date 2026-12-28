@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.2.25
+
+- Fix: Window map lift actually opens the window now.
+  NoPilot is never the foreground process and the
+  Win+Shift half of the Copilot chord lands on the
+  foreground app, so the switch had no foreground rights
+  and Windows refused it. The ladder now restores and
+  waits for minimized windows, sends a zero-effect input
+  event to become the last input sender, attaches to the
+  foreground and then the target thread with a real
+  raise, toggles topmost, falls back to the alt-tab
+  switch path, and retries once. The card hides before
+  the switch so the opened window is unobstructed.
+  Releasing Copilot before lift still cancels, always.
+- Window map slide is faster: one tile per 0.075 of pad
+  width instead of 0.14, and a fast swipe is amplified
+  so it crosses the grid in one motion while a slow
+  slide stays 1:1 for picking one tile. The highlight
+  paints immediately instead of trailing a frame behind
+  the finger. `window_map_slide` tunes the travel.
+- Every switch attempt traces per-rung result and error
+  codes, and the self-test reports the foreground lock
+  timeout and last-input age, so a switch failure on
+  your machine is diagnosable from the pasted trace.
+  Still counts and codes only, never window titles.
+- `window_map_alt_trick = on` enables a last-resort Alt
+  tap if every other switch rung is refused on your
+  machine. Off by default: it is a synthetic key chord
+  and the cleaner rungs should land first.
+
 ## 0.2.24
 
 - Window map: hold Copilot, press the center of the pad and
