@@ -608,7 +608,6 @@ mod tests {
         assert_eq!(at(&px, w, 150, 110), 0x1C1C1E);
     }
 
-
     #[test]
     fn animation_math_static_at_rest() {
         assert_eq!(ease_out_cubic(0.0), 0.0);

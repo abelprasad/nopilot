@@ -104,9 +104,7 @@ impl Config {
                 "now_playing_tap" => {
                     cfg.now_playing_tap = !matches!(value, "off" | "false" | "0" | "no")
                 }
-                "animations" => {
-                    cfg.animations = !matches!(value, "off" | "false" | "0" | "no")
-                }
+                "animations" => cfg.animations = !matches!(value, "off" | "false" | "0" | "no"),
                 "tap_movement" => {
                     if let Ok(v) = value.parse::<f32>() {
                         cfg.tap_movement = v.clamp(0.005, 0.10);

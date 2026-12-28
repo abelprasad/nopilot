@@ -2533,12 +2533,7 @@ fn step_display_levels() -> bool {
 fn query_reduced_motion() -> bool {
     let mut enabled: BOOL = 1;
     unsafe {
-        SystemParametersInfoW(
-            0x1042,
-            0,
-            &mut enabled as *mut BOOL as *mut c_void,
-            0,
-        );
+        SystemParametersInfoW(0x1042, 0, &mut enabled as *mut BOOL as *mut c_void, 0);
     }
     enabled == 0
 }
