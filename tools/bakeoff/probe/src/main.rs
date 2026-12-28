@@ -55,8 +55,8 @@ struct MemCounters {
 struct WsExInfo {
     virtual_address: *mut c_void,
     // PSAPI_WORKING_SET_EX_BLOCK bitfield in one usize:
-    // bit0 Valid, bits1-5 ShareCount, bits6-16 Win32Protection,
-    // bit17 Shared, bit18 Node, bit19 Locked, bit20 LargePage, bit21 Bad
+    // bit0 Valid, bits1-3 ShareCount, bits4-14 Win32Protection,
+    // bit15 Shared, bits16-21 Node, bit22 Locked, bit23 LargePage, bit24 Bad
     attributes: usize,
 }
 #[repr(C)]
@@ -106,7 +106,7 @@ fn mem(label: &str) -> (usize, usize) {
                     if K32QueryWorkingSetEx(GetCurrentProcess(), infos.as_mut_ptr(), cb) != 0 {
                         for info in &infos {
                             let valid = info.attributes & 1 != 0;
-                            let shared = (info.attributes >> 17) & 1 != 0;
+                            let shared = (info.attributes >> 15) & 1 != 0;
                             if valid && !shared {
                                 private_pages += 1;
                             }
