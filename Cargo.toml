@@ -1,6 +1,6 @@
 [package]
 name = "nopilot"
-version = "0.2.19"
+version = "0.2.20"
 edition = "2021"
 description = "Put the Copilot key to work. A tiny native Windows toolbox in Rust."
 license = "MIT"
@@ -17,7 +17,7 @@ stats = []
 share = []
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 panic = "abort"

@@ -4,6 +4,8 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 #[cfg(windows)]
+mod media;
+#[cfg(windows)]
 mod update;
 #[cfg(windows)]
 mod windows;

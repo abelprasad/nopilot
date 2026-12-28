@@ -2,6 +2,7 @@
 //! The Windows shell (hooks, Raw Input, overlay, audio, brightness)
 //! lives in the binary and feeds contacts into this state machine.
 
+pub mod now_playing;
 pub mod overlay;
 
 /// Which edge slider a contact belongs to.
@@ -43,6 +44,10 @@ pub struct Config {
     pub sensitivity: f32,
     /// Arm key: true = Copilot key (F23 sequence), false = hold Caps Lock.
     pub arm_copilot: bool,
+    /// Now-playing row in the overlay. On by default; off means
+    /// the media worker never spawns and the card keeps its
+    /// original height.
+    pub now_playing: bool,
 }
 
 impl Default for Config {
@@ -51,6 +56,7 @@ impl Default for Config {
             edge_fraction: 0.12,
             sensitivity: 1.0,
             arm_copilot: true,
+            now_playing: true,
         }
     }
 }
@@ -78,6 +84,7 @@ impl Config {
                     }
                 }
                 "arm_key" => cfg.arm_copilot = value != "caps",
+                "now_playing" => cfg.now_playing = !matches!(value, "off" | "false" | "0" | "no"),
                 _ => {}
             }
         }
@@ -968,6 +975,9 @@ mod tests {
         assert_eq!(c.edge_fraction, 0.30);
         assert_eq!(c.sensitivity, 1.5);
         assert!(!c.arm_copilot);
+        assert!(c.now_playing);
+        assert!(!Config::parse("now_playing = off").now_playing);
+        assert!(Config::parse("now_playing = on").now_playing);
         assert_eq!(Config::parse(""), Config::default());
     }
 

@@ -13,6 +13,7 @@ fn main() {
             cpu_pct: Some(23),
             memory_pct: 61,
             battery_pct: Some(84),
+            now_playing: false,
             charging: true,
         },
         OverlayState {
@@ -23,6 +24,7 @@ fn main() {
             cpu_pct: Some(8),
             memory_pct: 70,
             battery_pct: Some(80),
+            now_playing: false,
             charging: false,
         },
         OverlayState {
@@ -33,6 +35,7 @@ fn main() {
             cpu_pct: None,
             memory_pct: 45,
             battery_pct: Some(15),
+            now_playing: false,
             charging: false,
         },
     ];
