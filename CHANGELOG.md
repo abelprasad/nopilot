@@ -1,5 +1,33 @@
 # Changelog
 
+## 0.2.26
+
+- The now-playing row is two lines: title on top, artist
+  under it. On one line a long title pushed the artist out
+  completely. The source label still shows only when more
+  than one player is open; it sits on the right of the
+  artist line, or takes the artist's place when there is
+  none.
+- A session without a title now shows the same dim music
+  note as no session at all. It used to say "Nothing
+  playing" next to a live play or pause glyph.
+- Window map is calmer. Only the highlighted tile has a
+  background, and its full title gets a line of its own
+  above the tiles. App names are gone from the tiles, the
+  icon already says it. The green dot sits next to the
+  current window's icon.
+- Rings are a bit larger with a thicker stroke, and the
+  small text went from 11 to 12 px. "Charging" and
+  "Plugged" are neutral text now, only the bolt is green.
+- The card is 10 px taller, plus 16 px more with the
+  now-playing row on. Tiles line up with the slider bars.
+- Fix: the highlight outline on a window map tile was
+  clipped on high-DPI screens.
+- Two duplicate cached fonts are gone, and ring caps are
+  computed once per ring instead of once per pixel.
+  Gestures and config are unchanged. Still zero
+  dependencies.
+
 ## 0.2.25
 
 - Fix: Window map lift actually opens the window now.

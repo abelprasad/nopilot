@@ -2312,9 +2312,9 @@ struct State {
     coalesced_frames: u64,
     last_clip_ms: u64,
     last_trace_slide_ms: u64,
-    // Cached GDI fonts + DIB: creating 8 fonts and a DIB section
+    // Cached GDI fonts + DIB: creating fonts and a DIB section
     // per paint was per-frame allocation at finger speed.
-    font_cache: [*mut c_void; 8],
+    font_cache: [*mut c_void; 6],
     font_dpi: u32,
     mem_dc: *mut c_void,
     dib: *mut c_void,
@@ -2464,8 +2464,9 @@ fn sample_stats(force: bool) {
 }
 
 /// Compact overlay only: simple sliders + now-playing row +
-/// stats rings, 300x204 (300x228 with the row on),
-/// logical px, scaled by window DPI so text never clips.
+/// stats rings, 300x214 (300x254 with the row on, 18 px more
+/// while the window map is open), logical px, scaled by
+/// window DPI so text never clips.
 fn resize_overlay() {
     let st = state();
     if st.overlay.is_null() {
@@ -3635,12 +3636,13 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
         return 0;
     }
     if m == WM_PAINT {
-        // Simple design (Opus 5.6 brainstorm + separate review):
+        // Simple design:
         // two thin flat sliders, compact stats with small
         // colorful rings, WiFi line. No slabs, no hero number.
         // Shape pass is a pure-Rust coverage rasterizer
         // (nopilot::overlay) into a cached DIB; GDI draws text on
-        // top. No Direct2D, no GPU state. Compact only, 300x204.
+        // top. No Direct2D, no GPU state. Compact only, sized by
+        // overlay_h.
         let mut ps = PAINTSTRUCT {
             hdc: null_mut(),
             fErase: 0,
@@ -3711,17 +3713,6 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                     count: st.map_tiles.len(),
                     highlight: gesture.map(|g| g.highlight).unwrap_or(0),
                     current: gesture.map(|g| g.current).unwrap_or(usize::MAX),
-                    minimized_mask: st
-                        .map_tiles
-                        .iter()
-                        .enumerate()
-                        .fold(0u8, |mask, (i, tile)| {
-                            if tile.minimized {
-                                mask | (1 << i)
-                            } else {
-                                mask
-                            }
-                        }),
                     progress: if animations_on(st) {
                         nopilot::overlay::anim_progress(st.map_open_at_ms, now_ms, 200)
                     } else {
@@ -3801,16 +3792,14 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
             st.font_cache = [
                 mkfont(14, 400, "Segoe UI"),
                 mkfont(14, 600, "Segoe UI Semibold"),
-                mkfont(14, 600, "Segoe UI Semibold"),
                 mkfont(13, 600, "Segoe UI Semibold"),
-                mkfont(11, 400, "Segoe UI"),
                 mkfont(12, 400, "Segoe UI"),
                 mkfont(16, 400, "Segoe MDL2 Assets"),
                 mkfont(14, 400, "Segoe MDL2 Assets"),
             ];
             st.font_dpi = dpi;
         }
-        let [font_name, font_name_active, font_value, font_ring, font_caption, _font_wifi, font_icon, font_wifi_icon] =
+        let [font_name, font_strong, font_ring, font_caption, font_icon, font_small_icon] =
             st.font_cache;
 
         // Text helpers, positions in 96-DPI px. Rects get real
@@ -3899,7 +3888,7 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                 220,
                 baseline,
                 0x0,
-                if active { font_name_active } else { font_name },
+                if active { font_strong } else { font_name },
                 name_color,
             );
             draw(
@@ -3908,7 +3897,7 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                 280,
                 baseline,
                 0x2,
-                font_value,
+                font_strong,
                 if dim || (edge == Edge::Volume && st.muted) {
                     TEXT_DIM
                 } else {
@@ -3925,37 +3914,25 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
             0
         };
 
-        // Now-playing row: glyph + "Title — Artist", dim when
-        // nothing plays. Center tap flips the glyph
-        // optimistically and flashes it green; a no-op or
-        // failed tap flashes dim instead. No failure label.
+        // Now-playing row: glyph, title line, detail line under
+        // it, or one dim line when nothing plays. Center tap
+        // flips the glyph optimistically and flashes it green;
+        // a no-op or failed tap flashes dim instead. No failure
+        // label.
         if st.cfg.now_playing {
             let snap = &st.media_snapshot;
-            let baseline = nopilot::overlay::NOW_PLAYING_BASELINE;
+            let title_y = nopilot::overlay::NOW_PLAYING_BASELINE;
+            let detail_y = nopilot::overlay::NOW_PLAYING_DETAIL_BASELINE;
+            let mid_y = nopilot::overlay::NOW_PLAYING_MID_BASELINE;
             let flash = now_ms < st.media_flash_until_ms;
             // Row fades and slides in on arm (6 px, ease-out);
             // static once arm_progress reaches 1.
             let row_ease = nopilot::overlay::ease_out_cubic(arm_progress);
             let row_dx = ((1.0 - row_ease) * 6.0).round() as i32;
-            let row_text = lerp_colorref(0x004C_4A4A, TEXT1, row_ease);
+            let row_title = lerp_colorref(0x004C_4A4A, TEXT1, row_ease);
+            let row_detail = lerp_colorref(0x003A_3838, TEXT2, row_ease);
             let row_dim = lerp_colorref(0x003A_3838, TEXT_DIM, row_ease);
-            if snap.status.is_none() {
-                let dim = if flash && !st.media_flash_ok {
-                    0x004C_4A4A // darker than TEXT_DIM: the dim flash
-                } else {
-                    row_dim
-                };
-                draw_center("\u{E8D6}", 28 + row_dx, baseline, 12, font_icon, dim);
-                draw(
-                    "Nothing playing",
-                    44 + row_dx,
-                    280,
-                    baseline,
-                    0x0,
-                    font_name,
-                    dim,
-                );
-            } else {
+            if let Some(lines) = snap.row_lines() {
                 // MDL2: E768 play triangle shown while paused,
                 // E769 pause bars while playing.
                 let glyph = if snap.is_playing() {
@@ -3975,7 +3952,7 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                 } else if flash {
                     TEXT_DIM
                 } else {
-                    row_text
+                    row_title
                 };
                 let glyph_dy = if flash && st.media_flash_ok && animations_on(st) {
                     -((1.0 - flash_progress) * 2.0).round() as i32
@@ -3992,48 +3969,89 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                 draw_center(
                     glyph,
                     28 + row_dx + glyph_dx,
-                    baseline + glyph_dy,
+                    mid_y + glyph_dy,
                     12,
                     font_icon,
                     glyph_color,
                 );
-                // Source label only when more than one session
-                // exists, so a browser hijack explains itself.
-                let label_w = if snap.session_count > 1 {
-                    draw(
-                        &snap.source_label,
-                        220,
-                        280,
-                        baseline,
-                        0x2,
-                        font_caption,
-                        TEXT2,
-                    );
-                    64
-                } else {
-                    0
-                };
+                let failed = flash && !st.media_flash_ok;
                 draw(
-                    &snap.row_text(42),
+                    lines.title,
                     44 + row_dx,
-                    280 - label_w,
-                    baseline,
+                    280,
+                    if lines.detail.is_empty() && lines.source.is_none() {
+                        mid_y
+                    } else {
+                        title_y
+                    },
                     0x0,
                     font_name,
-                    if flash && !st.media_flash_ok {
-                        TEXT_DIM
-                    } else {
-                        row_text
-                    },
+                    if failed { TEXT_DIM } else { row_title },
+                );
+                // Source label only when more than one session
+                // exists, so a browser hijack explains itself.
+                // It holds still while the row slides in.
+                let detail_right = if let Some(source) = lines.source {
+                    draw(
+                        source,
+                        208,
+                        280,
+                        detail_y,
+                        0x2,
+                        font_caption,
+                        if failed { TEXT_DIM } else { row_detail },
+                    );
+                    198
+                } else {
+                    280
+                };
+                if !lines.detail.is_empty() {
+                    draw(
+                        lines.detail,
+                        44 + row_dx,
+                        detail_right,
+                        detail_y,
+                        0x0,
+                        font_caption,
+                        if failed { TEXT_DIM } else { row_detail },
+                    );
+                }
+            } else {
+                let dim = if flash && !st.media_flash_ok {
+                    0x004C_4A4A // darker than TEXT_DIM: the dim flash
+                } else {
+                    row_dim
+                };
+                draw_center("\u{E8D6}", 28 + row_dx, mid_y, 12, font_icon, dim);
+                draw(
+                    "Nothing playing",
+                    44 + row_dx,
+                    280,
+                    mid_y,
+                    0x0,
+                    font_name,
+                    dim,
                 );
             }
         }
 
-        // Window map tiles: icon, truncated title, app name.
-        // Rings and bottom row hide while the map is open so
-        // the card stays compact; sliders/row never move.
+        // Window map: full title of the highlighted window on
+        // its own line, then icon + short title per tile. Rings
+        // and bottom row hide while the map is open so the card
+        // stays compact; sliders/row never move.
         if !st.map_tiles.is_empty() {
             let highlight = st.machine.map.map(|g| g.highlight).unwrap_or(0);
+            if let Some(tile) = st.map_tiles.get(highlight) {
+                draw(
+                    &tile.title,
+                    20,
+                    280,
+                    nopilot::overlay::MAP_TITLE_BASELINE + dy,
+                    0x0,
+                    font_name,
+                    TEXT1,
+                );
+            }
             for (i, tile) in st.map_tiles.iter().enumerate() {
                 let (tx, ty, tw, _th) = nopilot::overlay::tile_rect(i, st.cfg.now_playing);
                 let (tx, ty, tw) = (tx as i32, ty as i32, tw as i32);
@@ -4062,7 +4080,7 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                         .or_else(|| tile.title.chars().next())
                         .map(|c| c.to_uppercase().collect::<String>())
                         .unwrap_or_default();
-                    draw_center(&initial, cx, ty + 22, 14, font_name_active, TEXT2);
+                    draw_center(&initial, cx, ty + 18, 14, font_strong, TEXT2);
                 }
                 let title_color = if i == highlight {
                     TEXT1
@@ -4071,10 +4089,7 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                 } else {
                     TEXT2
                 };
-                draw_center(&tile.title, cx, ty + 38, 29, font_caption, title_color);
-                if !tile.app.is_empty() {
-                    draw_center(&tile.app, cx, ty + 49, 29, font_caption, TEXT_DIM);
-                }
+                draw_center(&tile.title, cx, ty + 35, 28, font_caption, title_color);
             }
         }
 
@@ -4082,13 +4097,12 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
             // Ring values + captions. Centers shared with rasterizer.
             let centers = nopilot::overlay::ring_centers(st.stats.battery_pct.is_some());
             let cpu_text = nopilot::overlay::ring_value_text(st.stats.cpu_pct);
-            let mut ring_labels: Vec<(String, String, u32, u32)> = vec![
-                (cpu_text, "CPU".into(), TEXT1, TEXT2),
+            let mut ring_labels: Vec<(String, String, u32)> = vec![
+                (cpu_text, "CPU".into(), TEXT1),
                 (
                     nopilot::overlay::ring_value_text(Some(st.stats.ram_pct)),
                     "Memory".into(),
                     TEXT1,
-                    TEXT2,
                 ),
             ];
             if let Some(batt) = st.stats.battery_pct {
@@ -4103,14 +4117,13 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                         "Battery".into()
                     },
                     if low { RED_TEXT } else { TEXT1 },
-                    if st.stats.plugged { GREEN } else { TEXT2 },
                 ));
             }
-            for (i, (value, caption, vcolor, ccolor)) in ring_labels.iter().enumerate() {
+            for (i, (value, caption, vcolor)) in ring_labels.iter().enumerate() {
                 let cx = centers[i] as i32;
-                draw_center(value, cx, 137 + dy, 26, font_ring, *vcolor);
-                // Plugged in: bolt glyph left of the caption, group
-                // centered on the ring.
+                draw_center(value, cx, 138 + dy, 26, font_ring, *vcolor);
+                // Plugged in: green bolt left of the caption, group
+                // centered on the ring. Caption text stays neutral.
                 if i == 2 && st.stats.plugged {
                     SelectObject(mem, font_caption);
                     let mut extent = POINT::default();
@@ -4118,18 +4131,18 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                     GetTextExtentPoint32W(mem, ct.as_ptr(), ct.len() as i32 - 1, &mut extent);
                     let text_w = (extent.x as f32 / scale_f) as i32;
                     let gx = cx - (12 + 2 + text_w) / 2;
-                    draw_center("\u{E945}", gx + 6, 168 + dy, 8, font_wifi_icon, GREEN);
+                    draw_center("\u{E945}", gx + 6, 173 + dy, 8, font_small_icon, GREEN);
                     draw(
                         caption,
                         gx + 14,
                         gx + 14 + 80,
-                        168 + dy,
+                        173 + dy,
                         0x0,
                         font_caption,
-                        *ccolor,
+                        TEXT2,
                     );
                 } else {
-                    draw_center(caption, cx, 168 + dy, 40, font_caption, *ccolor);
+                    draw_center(caption, cx, 173 + dy, 40, font_caption, TEXT2);
                 }
             }
 
@@ -4172,12 +4185,12 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                 GetTextExtentPoint32W(mem, wt.as_ptr(), wt.len() as i32 - 1, &mut extent);
                 let text_w = ((extent.x as f32 / scale_f) as i32).min(64);
                 let gx = cx - (14 + 4 + text_w) / 2;
-                draw_center(glyph, gx + 7, 190 + dy, 10, font_wifi_icon, TEXT2);
+                draw_center(glyph, gx + 7, 193 + dy, 10, font_small_icon, TEXT2);
                 draw(
                     text,
                     gx + 18,
                     gx + 18 + 64,
-                    190 + dy,
+                    193 + dy,
                     0x0,
                     font_caption,
                     TEXT2,
@@ -4664,7 +4677,7 @@ pub fn run(probe: bool) -> i32 {
             coalesced_frames: 0,
             last_clip_ms: 0,
             last_trace_slide_ms: 0,
-            font_cache: [null_mut(); 8],
+            font_cache: [null_mut(); 6],
             font_dpi: 0,
             mem_dc: null_mut(),
             dib: null_mut(),
@@ -4760,7 +4773,7 @@ pub fn run(probe: bool) -> i32 {
             (screen_w - 300) / 2,
             16,
             300,
-            204,
+            nopilot::overlay::OVERLAY_H as i32,
             null_mut(),
             null_mut(),
             inst,

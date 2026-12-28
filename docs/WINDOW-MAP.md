@@ -56,17 +56,26 @@ alt-tab would show: visible, titled, not cloaked
 suspended UWP ghosts), not a tool window or owned window
 unless it asks for a taskbar button (`WS_EX_APPWINDOW`),
 never NoPilot's own windows, never shell windows (desktop,
-taskbar). Minimized windows are included and drawn dimmer.
+taskbar). Minimized windows are included, with a dimmer
+title.
 
 Z-order is the MRU proxy: current window first, then most
 recently raised. Windows has no public true alt-tab MRU
 list, and the undocumented routes are not worth it.
 
-Tile content is app icon, window title, app name. Icon
-ladder: window icon via `WM_GETICON` with a 30 ms timeout
-so a hung app cannot stall the dwell, then class icon,
-then exe icon. No icon means the app initial letter. Live
-previews are not in this slice; see below.
+Tile content is app icon and a short window title. The
+highlighted window's title also gets its own line above the
+tiles at full card width, so the pick is readable before
+you lift. Only the highlighted tile has a background and an
+outline; the rest sit straight on the card. The green dot
+beside an icon marks the current window and stays there
+when the highlight moves away. App names are not drawn; the
+icon already says which app it is.
+
+Icon ladder: window icon via `WM_GETICON` with a 30 ms
+timeout so a hung app cannot stall the dwell, then class
+icon, then exe icon. No icon means the app initial letter.
+Live previews are not in this slice; see below.
 
 ## Switching
 

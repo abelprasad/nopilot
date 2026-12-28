@@ -132,8 +132,9 @@ pub fn cap_title(title: &str) -> String {
 }
 
 /// App name from an exe path: "C:\\...\\brave.exe" -> "brave".
-/// Empty or extension-only paths give an empty name; the tile
-/// then shows the title alone. Never the full path.
+/// Not drawn; its first letter stands in for a missing icon.
+/// Empty or extension-only paths give an empty name, and the
+/// title initial is used instead. Never the full path.
 pub fn app_name_from_path(path: &str) -> String {
     let file = path.rsplit(['\\', '/']).next().unwrap_or("");
     let stem = file.strip_suffix(".exe").unwrap_or(file);
