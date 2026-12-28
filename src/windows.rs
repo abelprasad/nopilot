@@ -10,6 +10,7 @@
     clippy::missing_safety_doc
 )]
 
+use nopilot::now_playing::PlaybackStatus;
 use nopilot::{normalize, Config, Contact, Edge, Effect, Machine};
 use std::ffi::c_void;
 use std::ptr::{addr_of_mut, null, null_mut};
@@ -332,6 +333,8 @@ extern "system" {
     fn SetClipboardData(format: u32, mem: HANDLE) -> HANDLE;
     fn CloseClipboard() -> BOOL;
     fn GetDpiForWindow(h: HWND) -> u32;
+    fn SystemParametersInfoW(action: u32, param: u32, pv: *mut c_void, winini: u32) -> BOOL;
+    fn GetMessageTime() -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -2343,6 +2346,19 @@ struct State {
     media: Option<crate::media::MediaWorker>,
     media_snapshot: nopilot::now_playing::Snapshot,
     media_generation: u64,
+    // Optimistic glyph after a center tap, pending refresh
+    // confirmation; revert status if the command fails.
+    media_pending: Option<PlaybackStatus>,
+    media_revert: Option<PlaybackStatus>,
+    media_tap_seq: u64,
+    // Tap flash feedback: glyph/row highlight until this tick.
+    // Bounded timer clears it; nothing repaints while idle.
+    media_flash_until_ms: u64,
+    media_flash_ok: bool,
+    // Animation clocks, paint-time only. Timers run only while
+    // armed and animating, then stop; idle repaints nothing.
+    armed_at_ms: u64,
+    reduced_motion: bool,
     x_range: (i32, i32),
     y_range: (i32, i32),
     kb_hook: HHOOK,
@@ -2479,7 +2495,7 @@ fn request_frame() {
         st.last_paint_ms = now;
         let moving = step_display_levels();
         unsafe { InvalidateRect(st.overlay, null(), 1) };
-        if moving && !st.frame_pending {
+        if (moving || animating(st, now)) && !st.frame_pending {
             st.frame_pending = true;
             unsafe { SetTimer(st.overlay, 3, 16, null_mut()) };
         }
@@ -2513,6 +2529,50 @@ fn step_display_levels() -> bool {
     moving
 }
 
+/// Windows "show animations" setting (SPI_GETCLIENTAREAANIMATION).
+/// Queried once per arm, never polled. If the call fails,
+/// animations stay on; the config toggle still works.
+fn query_reduced_motion() -> bool {
+    let mut enabled: BOOL = 1;
+    unsafe {
+        SystemParametersInfoW(0x1042, 0, &mut enabled as *mut BOOL as *mut c_void, 0);
+    }
+    enabled == 0
+}
+
+fn animations_on(st: &State) -> bool {
+    st.cfg.animations && !st.reduced_motion
+}
+
+/// True while a bounded animation still needs frames: arm
+/// sweep/fade (300 ms) or tap flash (350 ms), armed only.
+fn animating(st: &State, now_ms: u64) -> bool {
+    st.machine.armed
+        && animations_on(st)
+        && (now_ms < st.armed_at_ms + 300 || now_ms < st.media_flash_until_ms)
+}
+
+/// Keep the 16 ms frame timer alive while animating. It
+/// stops itself in the timer handler once static.
+fn ensure_anim_timer() {
+    let st = state();
+    if !st.overlay.is_null() && animating(st, unsafe { GetTickCount64() }) {
+        unsafe { SetTimer(st.overlay, 3, 16, null_mut()) };
+    }
+}
+
+/// Lerp two COLORREFs (0x00BBGGRR) for paint-time fades.
+fn lerp_colorref(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let mut out = 0u32;
+    for shift in [0, 8, 16] {
+        let ca = ((a >> shift) & 0xFF) as f32;
+        let cb = ((b >> shift) & 0xFF) as f32;
+        out |= ((ca + (cb - ca) * t).round() as u32) << shift;
+    }
+    out
+}
+
 fn apply(effect: Effect) {
     let st = state();
     match effect {
@@ -2531,6 +2591,14 @@ fn apply(effect: Effect) {
             }
             st.fade_step = 0;
             st.active_edge = None;
+            st.media_pending = None;
+            st.media_revert = None;
+            st.media_flash_until_ms = 0;
+            // Never show or act on the previous arm's snapshot:
+            // dim row until the fresh sample lands.
+            st.media_snapshot = nopilot::now_playing::Snapshot::default();
+            st.armed_at_ms = GetTickCount64();
+            st.reduced_motion = query_reduced_motion();
             sample_stats(true);
             if !st.overlay.is_null() {
                 KillTimer(st.overlay, 1);
@@ -2573,6 +2641,10 @@ fn apply(effect: Effect) {
                 ShowWindow(st.overlay, SW_SHOWNOACTIVATE);
                 // Stats refresh timer exists only while armed.
                 SetTimer(st.overlay, 2, 1000, null_mut());
+                // Frame timer only while the arm animation runs.
+                if animations_on(st) {
+                    SetTimer(st.overlay, 3, 16, null_mut());
+                }
                 InvalidateRect(st.overlay, null(), 1);
             }
         },
@@ -2587,16 +2659,21 @@ fn apply(effect: Effect) {
                 MOVE_SWALLOWED.load(SeqCst)
             ));
             trace_line(format!(
-                "frames painted={} coalesced={} paint_avg_us={} paint_max_us={}",
+                "frames painted={} coalesced={} paint_avg_us={} paint_max_us={} animations={} reduced_motion={}",
                 st.paint_frames,
                 st.coalesced_frames,
                 st.paint_total_us.checked_div(st.paint_frames).unwrap_or(0),
-                st.paint_max_us
+                st.paint_max_us,
+                animations_on(st),
+                st.reduced_motion
             ));
             if !st.overlay.is_null() {
                 KillTimer(st.overlay, 3);
             }
             st.frame_pending = false;
+            st.media_pending = None;
+            st.media_revert = None;
+            st.media_flash_until_ms = 0;
             st.display_brightness = st.brightness;
             st.display_volume = st.volume;
             save_gesture_trace();
@@ -2652,6 +2729,53 @@ fn apply(effect: Effect) {
                 SetCursorPos(st.saved_cursor.x, st.saved_cursor.y);
             }
             request_frame();
+        }
+        Effect::CenterTap => {
+            // Explicit direction from the displayed status,
+            // never a toggle. No displayed session (or a status
+            // that is neither playing nor paused) is a no-op
+            // with a dim flash: safer than guessing a player
+            // the row is not showing.
+            let now = unsafe { GetTickCount64() };
+            let action = if st.cfg.now_playing && st.cfg.now_playing_tap {
+                st.media_snapshot.tap_action()
+            } else {
+                None
+            };
+            match action {
+                Some(action) if st.media.is_some() => {
+                    st.media_revert = st.media_snapshot.status;
+                    st.media_pending = Some(action.optimistic_status());
+                    st.media_snapshot.status = st.media_pending;
+                    st.media_flash_ok = true;
+                    st.media_flash_until_ms = now + 350;
+                    trace_line(format!("center-tap {}", action.name()));
+                    st.media_tap_seq += 1;
+                    let seq = st.media_tap_seq;
+                    if let Some(worker) = &st.media {
+                        worker.transport(st.media_generation, seq, action);
+                    }
+                }
+                _ => {
+                    st.media_flash_ok = false;
+                    st.media_flash_until_ms = now + 350;
+                    trace_line(
+                        if st.media_snapshot.status.is_none() {
+                            "center-tap no-op: no displayed session"
+                        } else {
+                            "center-tap no-op: displayed status not playing or paused"
+                        }
+                        .to_string(),
+                    );
+                }
+            }
+            if !st.overlay.is_null() {
+                unsafe {
+                    SetTimer(st.overlay, 4, 350, null_mut());
+                    InvalidateRect(st.overlay, null(), 1);
+                }
+                ensure_anim_timer();
+            }
         }
     }
 }
@@ -2895,11 +3019,15 @@ fn handle_raw_input(l: LPARAM) {
         return;
     }
     ensure_preparsed(device);
+    // Message time, not processing time: if the UI thread
+    // stalls, queued down/lift reports must not compress a
+    // long press into a tap.
+    let at_ms = unsafe { GetMessageTime() } as u32 as u64;
     // Process every report in the batch, in order. Dropping all but
     // the first loses lift/regrab transitions inside one WM_INPUT.
     for i in 0..count {
         let mut report = buf[32 + i * size_hid..32 + (i + 1) * size_hid].to_vec();
-        handle_report(&mut report, size_hid, count);
+        handle_report(&mut report, size_hid, count, at_ms);
     }
 }
 
@@ -2975,7 +3103,7 @@ fn save_gesture_trace() {
     let _ = std::fs::write(&path, report);
 }
 
-fn handle_report(report: &mut [u8], size_hid: usize, count: usize) {
+fn handle_report(report: &mut [u8], size_hid: usize, count: usize, at_ms: u64) {
     // Rollback-safe parser: the exact v0.2.4 sequence that worked
     // on Abel's Yoga (first X/Y/tip, link collection 0), plus the
     // HID contact ID so the machine can re-anchor relative on a
@@ -2992,7 +3120,13 @@ fn handle_report(report: &mut [u8], size_hid: usize, count: usize) {
     }
     let x_raw = usage_value(0x01, 0x30, report);
     let y_raw = usage_value(0x01, 0x31, report);
-    let tip = usage_value(0x0D, 0x42, report);
+    // Tip switch is a button usage. The v0.2.4 value read works
+    // at link collection 0 on the target pad; if it ever
+    // returns nothing, fall back to the button read so lift
+    // (and the tap that fires on it) still parses.
+    let tip = usage_value(0x0D, 0x42, report).or_else(|| {
+        pressed_buttons(0x0D, 0, report).map(|buttons| u32::from(buttons.contains(&0x42)))
+    });
     let id = usage_value(0x0D, 0x51, report).unwrap_or(0);
     if tip == Some(0) {
         let st = state();
@@ -3004,7 +3138,18 @@ fn handle_report(report: &mut [u8], size_hid: usize, count: usize) {
         if was_bound && (st.machine.armed || st.probe) && st.machine.slide.is_some() {
             trace_line(format!("lift id={id} slide cleared"));
         }
-        st.machine.lift();
+        // Lift fires a pending center tap. No position: lift
+        // reports may carry stale or zero X/Y, and movement was
+        // already checked on every tip-down report.
+        let cfg = st.cfg;
+        let effect = st.machine.lift_contact(id, at_ms, None, &cfg);
+        if st.machine.armed && usage_value(0x0D, 0x54, report) == Some(0) {
+            st.machine.note_all_contacts_up();
+        }
+        if effect == Effect::CenterTap && (st.machine.armed || st.probe) {
+            trace_line(format!("center-tap lift id={id}"));
+        }
+        apply(effect);
         return;
     }
     if let (Some(xr), Some(yr)) = (x_raw, y_raw) {
@@ -3014,7 +3159,7 @@ fn handle_report(report: &mut [u8], size_hid: usize, count: usize) {
             x: normalize(xr, st.x_range.0, st.x_range.1),
             y: normalize(yr, st.y_range.0, st.y_range.1),
             tip: true,
-            at_ms: unsafe { GetTickCount64() },
+            at_ms,
         };
         if st.probe {
             println!(
@@ -3041,6 +3186,27 @@ fn handle_report(report: &mut [u8], size_hid: usize, count: usize) {
             if contact.at_ms.saturating_sub(st.last_clip_ms) >= 250 {
                 st.last_clip_ms = contact.at_ms;
                 clip_to_saved();
+            }
+        }
+        // Two contacts never mean media. The single-contact
+        // parser cannot see a second finger, but the report's
+        // contact count (Digitizer 0x54) can. Only read it in
+        // tap context (tap pending, or a center contact with no
+        // slide) so slider reports pay nothing extra.
+        if st.machine.armed
+            && (st.machine.tap.is_some()
+                || st.machine.media_locked()
+                || (st.machine.slide.is_none() && nopilot::edge_at(contact.x, &st.cfg).is_none()))
+        {
+            if let Some(count) = usage_value(0x0D, 0x54, report) {
+                if count >= 2 {
+                    let cfg = st.cfg;
+                    st.machine
+                        .note_multi_contact(id, contact.x, contact.at_ms, &cfg);
+                    trace_line(format!("multi-contact count={count} tap cancelled"));
+                } else if count == 0 {
+                    st.machine.note_all_contacts_up();
+                }
             }
         }
         let before = st.machine.slide.map(|s| (s.edge, s.contact_id));
@@ -3110,18 +3276,27 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
         return 0;
     }
     if m == WM_TIMER && w == 3 {
-        // Frame tick: interpolation step + coalesced repaint.
+        // Frame tick: slider interpolation + bounded animations
+        // + coalesced repaint. Stops when everything is static;
+        // nothing repaints while idle or disarmed.
         let st = state();
         st.frame_pending = false;
         let moving = step_display_levels();
         st.last_paint_ms = GetTickCount64();
         InvalidateRect(h, null(), 1);
-        if moving && st.machine.armed {
+        if st.machine.armed && (moving || animating(st, st.last_paint_ms)) {
             st.frame_pending = true;
             SetTimer(h, 3, 16, null_mut());
         } else {
             KillTimer(h, 3);
         }
+        return 0;
+    }
+    if m == WM_TIMER && w == 4 {
+        // Tap flash expiry: one repaint back to normal colors,
+        // then the timer stops. No idle repaint loop.
+        KillTimer(h, 4);
+        InvalidateRect(h, null(), 1);
         return 0;
     }
     if m == WM_TIMER {
@@ -3187,6 +3362,17 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
         const GREEN: u32 = 0x0058_D130; // #30D158
         const RED_TEXT: u32 = 0x0061_69FF; // #FF6961
 
+        let now_ms = GetTickCount64();
+        let arm_progress = if animations_on(st) {
+            nopilot::overlay::anim_progress(st.armed_at_ms, now_ms, 300)
+        } else {
+            1.0
+        };
+        let flash_progress = if now_ms < st.media_flash_until_ms {
+            1.0 - (st.media_flash_until_ms - now_ms) as f32 / 350.0
+        } else {
+            1.0
+        };
         let ostate = nopilot::overlay::OverlayState {
             brightness: st.display_brightness,
             volume: st.display_volume,
@@ -3197,6 +3383,13 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
             battery_pct: st.stats.battery_pct,
             charging: st.stats.plugged,
             now_playing: st.cfg.now_playing,
+            arm_progress,
+            media_flash: (animations_on(st) && now_ms < st.media_flash_until_ms).then_some(
+                nopilot::overlay::MediaFlash {
+                    ok: st.media_flash_ok,
+                    progress: flash_progress,
+                },
+            ),
         };
         let (pw, ph, pixels) = nopilot::overlay::render(&ostate, scale_f);
 
@@ -3394,30 +3587,70 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
         };
 
         // Now-playing row: glyph + "Title — Artist", dim when
-        // nothing plays. Read-only this release; no gestures.
+        // nothing plays. Center tap flips the glyph
+        // optimistically and flashes it green; a no-op or
+        // failed tap flashes dim instead. No failure label.
         if st.cfg.now_playing {
             let snap = &st.media_snapshot;
             let baseline = nopilot::overlay::NOW_PLAYING_BASELINE;
+            let flash = now_ms < st.media_flash_until_ms;
+            // Row fades and slides in on arm (6 px, ease-out);
+            // static once arm_progress reaches 1.
+            let row_ease = nopilot::overlay::ease_out_cubic(arm_progress);
+            let row_dx = ((1.0 - row_ease) * 6.0).round() as i32;
+            let row_text = lerp_colorref(0x004C_4A4A, TEXT1, row_ease);
+            let row_dim = lerp_colorref(0x003A_3838, TEXT_DIM, row_ease);
             if snap.status.is_none() {
-                draw_center("\u{E8D6}", 28, baseline, 12, font_icon, TEXT_DIM);
+                let dim = if flash && !st.media_flash_ok {
+                    0x004C_4A4A // darker than TEXT_DIM: the dim flash
+                } else {
+                    row_dim
+                };
+                draw_center("\u{E8D6}", 28 + row_dx, baseline, 12, font_icon, dim);
                 draw(
                     "Nothing playing",
-                    44,
+                    44 + row_dx,
                     280,
                     baseline,
                     0x0,
                     font_name,
-                    TEXT_DIM,
+                    dim,
                 );
             } else {
-                // MDL2: E768 play triangle shown while paused
-                // (tap target later), E769 pause bars while playing.
+                // MDL2: E768 play triangle shown while paused,
+                // E769 pause bars while playing.
                 let glyph = if snap.is_playing() {
                     "\u{E769}"
                 } else {
                     "\u{E768}"
                 };
-                draw_center(glyph, 28, baseline, 12, font_icon, TEXT1);
+                // Glyph pop on tap: green fading back to normal
+                // while rising 2 px into place. Dim flash stays
+                // dim. Animations off: static flash color only.
+                let glyph_color = if flash && st.media_flash_ok {
+                    if animations_on(st) {
+                        lerp_colorref(GREEN, TEXT1, flash_progress)
+                    } else {
+                        GREEN
+                    }
+                } else if flash {
+                    TEXT_DIM
+                } else {
+                    row_text
+                };
+                let glyph_dy = if flash && st.media_flash_ok && animations_on(st) {
+                    -((1.0 - flash_progress) * 2.0).round() as i32
+                } else {
+                    0
+                };
+                draw_center(
+                    glyph,
+                    28 + row_dx,
+                    baseline + glyph_dy,
+                    12,
+                    font_icon,
+                    glyph_color,
+                );
                 // Source label only when more than one session
                 // exists, so a browser hijack explains itself.
                 let label_w = if snap.session_count > 1 {
@@ -3436,12 +3669,16 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                 };
                 draw(
                     &snap.row_text(42),
-                    44,
+                    44 + row_dx,
                     280 - label_w,
                     baseline,
                     0x0,
                     font_name,
-                    TEXT1,
+                    if flash && !st.media_flash_ok {
+                        TEXT_DIM
+                    } else {
+                        row_text
+                    },
                 );
             }
         }
@@ -3890,11 +4127,47 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             let st = state();
             if let Some(worker) = &st.media {
                 while let Ok(reply) = worker.replies.try_recv() {
-                    if reply.generation == st.media_generation {
+                    if reply.generation != st.media_generation {
+                        continue;
+                    }
+                    if reply.command_failed && reply.seq == st.media_tap_seq {
+                        // Revert the optimistic glyph, flash dim.
+                        // Static error strings only in the trace.
+                        if let Some(revert) = st.media_revert.take() {
+                            st.media_snapshot.status = Some(revert);
+                        }
+                        st.media_pending = None;
+                        st.media_flash_ok = false;
+                        st.media_flash_until_ms = GetTickCount64() + 350;
+                        if !st.overlay.is_null() {
+                            SetTimer(st.overlay, 4, 350, null_mut());
+                        }
+                        ensure_anim_timer();
+                        trace_line(format!(
+                            "center-tap failed: {}",
+                            reply.error.unwrap_or("unknown")
+                        ));
+                    }
+                    // Refresh from an earlier tap must not revert
+                    // a newer tap's optimistic glyph.
+                    if reply.seq != 0 && reply.seq < st.media_tap_seq {
+                        continue;
+                    }
+                    if let Some(snapshot) = reply.snapshot {
                         if let Some(err) = &reply.error {
                             trace_line(format!("now-playing sample error: {err}"));
                         }
-                        st.media_snapshot = reply.snapshot;
+                        let incoming_status = snapshot.status;
+                        let pending = st.media_pending;
+                        st.media_snapshot
+                            .reconcile(snapshot, pending, reply.final_refresh);
+                        if reply.final_refresh
+                            || incoming_status.is_none()
+                            || incoming_status == pending
+                        {
+                            st.media_pending = None;
+                            st.media_revert = None;
+                        }
                     }
                 }
             }
@@ -3940,7 +4213,7 @@ fn load_config() -> Config {
             }
             let _ = std::fs::write(
                 &path,
-                "# NoPilot config\n# arm_key = copilot | caps\narm_key = copilot\nedge_fraction = 0.12\nsensitivity = 1.0\n# now_playing = on | off (row in the overlay)\nnow_playing = on\n",
+                "# NoPilot config\n# arm_key = copilot | caps\narm_key = copilot\nedge_fraction = 0.12\nsensitivity = 1.0\n# now_playing = on | off (row in the overlay)\nnow_playing = on\n# now_playing_tap = on | off (center tap play/pause)\nnow_playing_tap = on\n# tap_movement = 0.03 (max tap travel, fraction of pad width)\ntap_movement = 0.03\n# animations = on | off (overlay motion; Windows reduced-motion wins)\nanimations = on\n",
             );
             Config::default()
         }
@@ -4017,6 +4290,13 @@ pub fn run(probe: bool) -> i32 {
             media: None,
             media_snapshot: nopilot::now_playing::Snapshot::default(),
             media_generation: 0,
+            media_pending: None,
+            media_revert: None,
+            media_tap_seq: 0,
+            media_flash_until_ms: 0,
+            media_flash_ok: false,
+            armed_at_ms: 0,
+            reduced_motion: false,
             device: null_mut(),
             x_range: (0, 1000),
             y_range: (0, 1000),

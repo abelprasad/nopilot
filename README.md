@@ -54,13 +54,15 @@ and offers restart. Design: `docs/UPDATER.md`.
 
 1. Hold the Copilot key. A small overlay shows brightness and volume.
 2. Slide a finger along the left edge for brightness, right edge for volume.
-3. The overlay is simple: an orange brightness slider, a blue
-   volume slider, a now-playing row (current track, read-only),
-   CPU/Memory/Battery percent rings, and WiFi, Bluetooth, and
-   uptime under.
+3. Quick-tap the center of the pad to play or pause the track
+   in the now-playing row. A slow press does nothing on
+   purpose; that dwell is saved for later.
+4. The overlay is simple: an orange brightness slider, a blue
+   volume slider, a now-playing row (current track), CPU/Memory/
+   Battery percent rings, and WiFi, Bluetooth, and uptime under.
    Control is relative: the level moves by how far your finger travels,
    so grabbing mid-edge never jumps.
-4. Release. Cursor returns to where it was, clicks work again.
+5. Release. Cursor returns to where it was, clicks work again.
 
 No Copilot key, or it misbehaves on your machine? Set `arm_key = caps`
 in the config and hold Caps Lock instead (it will not toggle caps).
@@ -99,6 +101,9 @@ arm_key = copilot
 edge_fraction = 0.12
 sensitivity = 1.0
 now_playing = on
+now_playing_tap = on
+tap_movement = 0.03
+animations = on
 ```
 
 Sliders are relative: finger position on the pad means nothing, only

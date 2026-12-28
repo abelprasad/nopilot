@@ -14,6 +14,8 @@ fn main() {
             memory_pct: 61,
             battery_pct: Some(84),
             now_playing: false,
+            arm_progress: 1.0,
+            media_flash: None,
             charging: true,
         },
         OverlayState {
@@ -25,6 +27,8 @@ fn main() {
             memory_pct: 70,
             battery_pct: Some(80),
             now_playing: false,
+            arm_progress: 1.0,
+            media_flash: None,
             charging: false,
         },
         OverlayState {
@@ -36,6 +40,8 @@ fn main() {
             memory_pct: 45,
             battery_pct: Some(15),
             now_playing: false,
+            arm_progress: 1.0,
+            media_flash: None,
             charging: false,
         },
     ];

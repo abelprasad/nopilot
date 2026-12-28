@@ -43,6 +43,36 @@ pub const BAR_W: f32 = 260.0;
 pub const BRI_BAR_Y: f32 = 38.0;
 pub const VOL_BAR_Y: f32 = 82.0;
 
+/// Tap flash ripple in the now-playing row. Progress 0..=1
+/// over the flash; the ring expands around the glyph and
+/// fades out. Paint-time only: a bounded annulus loop over
+/// pixels that already exist, no extra buffer or cache.
+#[derive(Debug, Clone, Copy)]
+pub struct MediaFlash {
+    pub ok: bool,
+    pub progress: f32,
+}
+
+/// Ease-out cubic: fast start, soft landing. One curve for
+/// every overlay animation so they feel like one system.
+pub fn ease_out_cubic(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// Animation progress 0..=1 from a start tick. A zero start
+/// (never armed) and a finished animation both read as 1,
+/// the static state, so paint needs no special cases.
+pub fn anim_progress(start_ms: u64, now_ms: u64, duration_ms: u64) -> f32 {
+    if start_ms == 0 || duration_ms == 0 || now_ms >= start_ms + duration_ms {
+        return 1.0;
+    }
+    if now_ms <= start_ms {
+        return 0.0;
+    }
+    (now_ms - start_ms) as f32 / duration_ms as f32
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct OverlayState {
     pub brightness: f32,
@@ -55,6 +85,12 @@ pub struct OverlayState {
     pub charging: bool,
     /// Show the now-playing row (card grows by NOW_PLAYING_H).
     pub now_playing: bool,
+    /// Arm animation progress 0..=1: rings sweep from empty
+    /// to their value, the now-playing row fades/slides in
+    /// (text pass). 1.0 is the static card.
+    pub arm_progress: f32,
+    /// Tap ripple, when a flash is running.
+    pub media_flash: Option<MediaFlash>,
 }
 
 type Rgb = (f32, f32, f32);
@@ -293,6 +329,41 @@ pub fn ring_centers(has_battery: bool) -> Vec<f32> {
     }
 }
 
+/// Expanding ring around the now-playing glyph. Green for a
+/// tap that fired, grey for a no-op or failure dim flash.
+/// Alpha fades to zero at progress 1, so the last frame is
+/// already the static card.
+fn draw_flash_ripple(px: &mut [u32], width: u32, scale: f32, flash: MediaFlash) {
+    let progress = flash.progress.clamp(0.0, 1.0);
+    let alpha = (1.0 - progress) * 0.55;
+    if alpha <= 0.0 {
+        return;
+    }
+    let cx = 28.0 * scale;
+    let cy = (NOW_PLAYING_BASELINE as f32 - 6.0) * scale;
+    let radius = (5.0 + 9.0 * ease_out_cubic(progress)) * scale;
+    let half_stroke = 1.0 * scale;
+    let extent = radius + half_stroke + 1.0;
+    let height = (px.len() as u32) / width;
+    let x0 = (cx - extent).max(0.0) as u32;
+    let x1 = ((cx + extent) as u32).min(width);
+    let y0 = (cy - extent).max(0.0) as u32;
+    let y1 = ((cy + extent) as u32).min(height);
+    let color = rgb(if flash.ok { 0x30D158 } else { 0x636366 });
+    for j in y0..y1 {
+        for i in x0..x1 {
+            let (fx, fy) = (i as f32 + 0.5, j as f32 + 0.5);
+            let dist = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
+            let cov = coverage((dist - radius).abs() - half_stroke);
+            if cov <= 0.0 {
+                continue;
+            }
+            let idx = (j * width + i) as usize;
+            px[idx] = pack(blend(unpack(px[idx]), color, cov * alpha));
+        }
+    }
+}
+
 /// Render the shape pass at `scale` (dpi/96). Returns packed
 /// 0x00RRGGBB pixels, row-major, OVERLAY_W*scale by OVERLAY_H*scale.
 pub fn render(state: &OverlayState, scale: f32) -> (u32, u32, Vec<u32>) {
@@ -355,18 +426,27 @@ pub fn render(state: &OverlayState, scale: f32) -> (u32, u32, Vec<u32>) {
         },
     );
 
+    if state.now_playing {
+        if let Some(flash) = state.media_flash {
+            draw_flash_ripple(&mut px, width, scale, flash);
+        }
+    }
+
+    // Rings sweep in on arm; values are real, only the arc
+    // length animates. Static once arm_progress reaches 1.
+    let sweep = ease_out_cubic(state.arm_progress);
     let centers = ring_centers(state.battery_pct.is_some());
     let mut rings = vec![
         Ring {
             cx: centers[0],
-            value: state.cpu_pct.map(|v| v as f32 / 100.0),
+            value: state.cpu_pct.map(|v| v as f32 / 100.0 * sweep),
             top: 0xBF5AF2,
             bottom: 0xBF5AF2,
             track: 0x3D2848,
         },
         Ring {
             cx: centers[1],
-            value: Some(state.memory_pct as f32 / 100.0),
+            value: Some(state.memory_pct as f32 / 100.0 * sweep),
             top: 0x64D2FF,
             bottom: 0x64D2FF,
             track: 0x233E45,
@@ -376,7 +456,7 @@ pub fn render(state: &OverlayState, scale: f32) -> (u32, u32, Vec<u32>) {
         let low = batt <= 20 && !state.charging;
         rings.push(Ring {
             cx: centers[2],
-            value: Some(batt as f32 / 100.0),
+            value: Some(batt as f32 / 100.0 * sweep),
             top: if low { 0xFF453A } else { 0x30D158 },
             bottom: if low { 0xFF453A } else { 0x30D158 },
             track: if low { 0x492424 } else { 0x20402A },
@@ -403,6 +483,8 @@ mod tests {
             battery_pct: Some(84),
             charging: true,
             now_playing: false,
+            arm_progress: 1.0,
+            media_flash: None,
         }
     }
 
@@ -524,6 +606,66 @@ mod tests {
         // Row band itself is plain card background; text pass
         // draws glyph + title on top.
         assert_eq!(at(&px, w, 150, 110), 0x1C1C1E);
+    }
+
+    #[test]
+    fn animation_math_static_at_rest() {
+        assert_eq!(ease_out_cubic(0.0), 0.0);
+        assert_eq!(ease_out_cubic(1.0), 1.0);
+        assert!(ease_out_cubic(0.5) > 0.5, "ease-out runs ahead early");
+        assert_eq!(anim_progress(0, 5000, 300), 1.0);
+        assert_eq!(anim_progress(1000, 1000, 300), 0.0);
+        assert_eq!(anim_progress(1000, 1150, 300), 0.5);
+        assert_eq!(anim_progress(1000, 9999, 300), 1.0);
+    }
+
+    #[test]
+    fn rings_sweep_on_arm_then_static() {
+        // Mid-sweep the CPU arc is shorter than at rest; at
+        // progress 1 the render is pixel-identical to static.
+        let mut s = state();
+        let (_, _, full) = render(&s, 1.0);
+        s.arm_progress = 0.0;
+        let (w, _, empty) = render(&s, 1.0);
+        // CPU ring top point: arc color at rest, track at 0.
+        assert_ne!(at(&full, w, 63, 112), at(&empty, w, 63, 112));
+        s.arm_progress = 1.0;
+        let (_, _, done) = render(&s, 1.0);
+        assert_eq!(full, done, "finished sweep must be the static card");
+    }
+
+    #[test]
+    fn tap_ripple_expands_and_fades_to_static() {
+        let mut s = state();
+        s.now_playing = true;
+        let (w, _, plain) = render(&s, 1.0);
+        s.media_flash = Some(MediaFlash {
+            ok: true,
+            progress: 0.5,
+        });
+        let (_, _, rippled) = render(&s, 1.0);
+        assert_ne!(plain, rippled, "mid-flash ripple must draw");
+        // Ripple stays in the row band: sliders above and
+        // rings below the hairline are untouched.
+        assert_eq!(plain[..(92 * w) as usize], rippled[..(92 * w) as usize]);
+        assert_eq!(plain[(124 * w) as usize..], rippled[(124 * w) as usize..]);
+        // Progress 1 is already the static card, no pop at end.
+        s.media_flash = Some(MediaFlash {
+            ok: true,
+            progress: 1.0,
+        });
+        let (_, _, faded) = render(&s, 1.0);
+        assert_eq!(plain, faded);
+        // No row, no ripple.
+        s.now_playing = false;
+        s.media_flash = Some(MediaFlash {
+            ok: false,
+            progress: 0.5,
+        });
+        let (_, _, norow) = render(&s, 1.0);
+        s.media_flash = None;
+        let (_, _, norow_plain) = render(&s, 1.0);
+        assert_eq!(norow, norow_plain);
     }
 
     #[test]

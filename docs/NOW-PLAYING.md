@@ -1,10 +1,38 @@
 # Now playing
 
-Read-only row in the hold-Copilot overlay: play/pause glyph,
-track title, artist, between the sliders and the stats rings.
-Dim "Nothing playing" row when no session exists, so the card
-height never jumps. Controls (center tap, flicks) are a later
-step; this row only reads.
+Row in the hold-Copilot overlay: play/pause glyph, track
+title, artist, between the sliders and the stats rings. Dim
+"Nothing playing" row when no session exists, so the card
+height never jumps. A quick center tap on the pad plays or
+pauses the displayed session. Flicks (next/previous) are not
+shipped; tap only.
+
+## Center tap
+
+- Armed only. The contact must start in the center zone,
+  lift in under 200 ms, and stay within `tap_movement`
+  (default 0.03 of pad width). 200-300 ms is a dead zone.
+  Still down at 300 ms is a dwell, reserved for Window map:
+  it cancels the tap and locks that contact out of media
+  until lift.
+- Edge contacts never tap, center contacts never slide, two
+  contacts never mean media. A second finger, a contact-ID
+  change, drift into an edge strip, or disarm mid-tap all
+  cancel with no media action.
+- The direction is explicit from the displayed status:
+  playing pauses, paused plays, via TryPauseAsync /
+  TryPlayAsync on the exact session object the row shows.
+  Never TryTogglePlayPauseAsync, never a media-key fallback.
+  A timed-out command (1000 ms cap) is cancelled and
+  reported, not retried, and an explicit direction cannot
+  flip playback back if it lands late.
+- No session displayed (or a status that is neither playing
+  nor paused): no-op with a dim flash. Guessing a player the
+  row is not showing is worse than doing nothing.
+- The glyph flips optimistically with a ripple flash, then
+  refresh samples at about 150, 400, and 900 ms reconcile
+  it. A failed command reverts the glyph and flashes dim.
+  No failure label in the overlay, ever.
 
 ## Route
 
@@ -16,7 +44,9 @@ flattened and generic bounds dropped (object results are
 `*mut c_void`), because the full sys output still references
 windows_core in wrapper types. Regenerate and diff the slice;
 never hand-edit slot order. Newer windows-bindgen (0.104)
-dropped `--no-deps`, so 0.63 is pinned for generation.
+dropped `--no-deps`, so 0.63 is pinned for generation. The
+slice already carried the TryPlayAsync / TryPauseAsync
+slots; no regeneration was needed for the tap.
 
 Filters: GlobalSystemMediaTransportControlsSessionManager,
 Session, MediaProperties, PlaybackInfo, PlaybackControls,
@@ -34,32 +64,55 @@ One MTA worker thread owns every GSMTC call. UI and hook
 threads send commands in and receive plain snapshots out
 (commands-in/snapshots-out), so the module can move into a
 helper process later without changing callers. Spawned lazily
-on first arm, sampled on arm, session objects released on
-disarm, worker parks. No polling while disarmed, no timer, no
-artwork, no cache. Async waits are capped (400 ms reads) and
-cancelled on timeout. Every failure becomes the dim row; the
-sliders never depend on this module.
+on first arm, sampled on arm, the displayed session retained
+while armed so a tap controls what the row shows, session
+objects released on disarm, worker parks. No polling while
+disarmed, no timer, no artwork, no cache. Async waits are
+capped (400 ms reads, 1000 ms commands) and cancelled on
+timeout. Every failure becomes the dim row; the sliders
+never depend on this module.
 
 Pick rule: playing first, Spotify wins a playing tie over a
 browser, then the current session, then the first titled one.
 Source label shows only when more than one session exists.
+
+## Animations
+
+Paint-time only, no extra buffers, caches, or artwork: rings
+sweep and the row fades/slides in over 300 ms on arm, a tap
+gets a glyph ripple and pop over 350 ms, slider fill
+smoothing as before. A bounded 16 ms frame timer runs only
+while armed and animating, then stops; idle repaints
+nothing. `animations = off` in config, or the Windows
+reduced-motion setting, leaves a static flash. Paint
+average/max and animation state land in the gesture trace.
 
 ## Privacy
 
 Track titles and artist names never go to logs, self-test
 output, or fixtures. Self-test reports session count, source
 label, status, string lengths, sample time, and memory
-counters (idle, armed, after disarm) only.
+counters (idle, armed, after disarm) only. Tap trace lines
+are static strings ("center-tap pause", failure reasons).
 
 ## Config
 
-`now_playing = on` by default in
-`%APPDATA%\nopilot\config.txt`. `off` means the worker never
-spawns and the card keeps its original height.
+In `%APPDATA%\nopilot\config.txt`, all on by default:
+
+- `now_playing = off`: worker never spawns, card keeps its
+  original height, tap disabled too.
+- `now_playing_tap = off`: row stays read-only.
+- `tap_movement = 0.03`: max tap travel, fraction of pad
+  width, beside `edge_fraction` and `sensitivity`.
+- `animations = off`: no overlay motion.
 
 ## Gates
 
 - Exe growth at most 40 KB pass, over 80 KB fail, vs the
-  379,392-byte v0.2.19 release.
+  402,944-byte v0.2.20 release.
 - Retained private working set at most 1.5 MB over baseline
   after disarm, device-measured via self-test.
+- Frame budget: paint average/max in the gesture trace stay
+  in the same range as the static card; animations add a
+  bounded annulus loop and color math, nothing per-pixel
+  over the whole card.

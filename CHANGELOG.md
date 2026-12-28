@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.2.21
+
+- Center tap play/pause: hold Copilot, quick-tap the center
+  of the pad, and the track in the now-playing row pauses or
+  plays. The tap has to start in the center, lift in under
+  200 ms, and barely move; a slow press does nothing on
+  purpose, that dwell is saved for later. Edge sliders are
+  untouched, two fingers never mean media, and disarming
+  mid-tap cancels. Flicks for next/previous are not in yet.
+- The direction is explicit from what the row shows: playing
+  pauses, paused plays, on that exact session. No blind
+  toggle, no media-key fallback, so a slow command can never
+  flip playback back. Nothing displayed means a dim flash
+  and no action instead of guessing a player. The glyph
+  flips right away with a ripple, then refreshes confirm it
+  or revert it if the command failed.
+- Overlay animations, paint-time only: rings sweep and the
+  now-playing row fades/slides in when the overlay opens, a
+  tap gets a glyph ripple and pop. No extra buffers, timers
+  stop when the card is static, nothing repaints while idle.
+  `animations = off` in config turns motion off, and the
+  Windows reduced-motion setting wins over the config.
+- Config: `now_playing_tap = off` keeps the row read-only,
+  `tap_movement` tunes how still a tap must be. Still zero
+  dependencies.
+
 ## 0.2.20
 
 - Now playing row: hold the Copilot key and the overlay shows

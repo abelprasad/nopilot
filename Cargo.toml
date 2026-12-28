@@ -1,6 +1,6 @@
 [package]
 name = "nopilot"
-version = "0.2.20"
+version = "0.2.21"
 edition = "2021"
 description = "Put the Copilot key to work. A tiny native Windows toolbox in Rust."
 license = "MIT"
