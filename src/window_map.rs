@@ -11,11 +11,35 @@ pub const MAP_COLS: usize = 4;
 pub const TITLE_CAP: usize = 200;
 /// Slide travel that moves the highlight one tile right/left,
 /// fraction of pad width. Relative from the dwell anchor, like
-/// the sliders: where the finger landed means nothing.
-pub const MAP_STEP_X: f32 = 0.14;
+/// the sliders: where the finger landed means nothing. 0.075
+/// (about 9 mm on a 120 mm pad) since v0.2.25: 0.14 needed a
+/// near full-pad swipe to cross the grid and read as slow on
+/// device. `window_map_slide` in config overrides this.
+pub const MAP_STEP_X: f32 = 0.075;
 /// Slide travel that moves the highlight one row, fraction of
-/// pad height. Rows are taller steps than columns are wide.
-pub const MAP_STEP_Y: f32 = 0.20;
+/// pad height. Rows are taller steps than columns are wide;
+/// the ratio to MAP_STEP_X is kept when config tunes the step.
+pub const MAP_STEP_Y: f32 = 0.11;
+
+/// Velocity gain for slide travel. A slow, deliberate slide
+/// (under 0.8 pad widths per second) moves the highlight
+/// exactly as far as the finger went, so picking one tile
+/// stays precise. A fast swipe is amplified up to 2.4x, so
+/// one flick of the finger crosses the whole grid instead of
+/// one tile. Gain is per contact report, from that report's
+/// travel and time gap; the core accumulates gained travel.
+pub fn slide_gain(speed_pad_per_sec: f32) -> f32 {
+    const SLOW: f32 = 0.8;
+    const FAST: f32 = 3.0;
+    const MAX_GAIN: f32 = 2.4;
+    if !speed_pad_per_sec.is_finite() || speed_pad_per_sec <= SLOW {
+        1.0
+    } else if speed_pad_per_sec >= FAST {
+        MAX_GAIN
+    } else {
+        1.0 + (speed_pad_per_sec - SLOW) / (FAST - SLOW) * (MAX_GAIN - 1.0)
+    }
+}
 
 /// One enumerated window, reduced to the facts the alt-tab
 /// filter needs. The shell fills this from Win32; tests build
@@ -64,14 +88,38 @@ pub fn map_rows(count: usize) -> usize {
 /// Travel rounds to whole tiles and clamps at the grid edges;
 /// a short last row clamps to its final tile.
 pub fn map_highlight(count: usize, current: usize, dx: f32, dy: f32) -> usize {
+    map_highlight_step(count, current, dx, dy, MAP_STEP_X, MAP_STEP_Y)
+}
+
+/// Same grid math with caller-tuned steps (`window_map_slide`
+/// config). Non-positive or non-finite steps fall back to the
+/// defaults so a bad config can never divide by zero.
+pub fn map_highlight_step(
+    count: usize,
+    current: usize,
+    dx: f32,
+    dy: f32,
+    step_x: f32,
+    step_y: f32,
+) -> usize {
     if count == 0 {
         return 0;
     }
+    let step_x = if step_x.is_finite() && step_x > 0.0 {
+        step_x
+    } else {
+        MAP_STEP_X
+    };
+    let step_y = if step_y.is_finite() && step_y > 0.0 {
+        step_y
+    } else {
+        MAP_STEP_Y
+    };
     let current = current.min(count - 1);
     let cols = MAP_COLS.min(count);
     let rows = map_rows(count);
-    let col = (current % MAP_COLS) as i32 + (dx / MAP_STEP_X).round() as i32;
-    let row = (current / MAP_COLS) as i32 + (dy / MAP_STEP_Y).round() as i32;
+    let col = (current % MAP_COLS) as i32 + (dx / step_x).round() as i32;
+    let row = (current / MAP_COLS) as i32 + (dy / step_y).round() as i32;
     let col = col.clamp(0, cols as i32 - 1) as usize;
     let row = row.clamp(0, rows as i32 - 1) as usize;
     (row * MAP_COLS + col).min(count - 1)
@@ -172,6 +220,40 @@ mod tests {
         // Degenerate counts fail safe.
         assert_eq!(map_highlight(0, 0, 1.0, 1.0), 0);
         assert_eq!(map_highlight(1, 0, 1.0, 1.0), 0);
+    }
+
+    #[test]
+    fn slide_gain_slow_precise_fast_amplified() {
+        // Deliberate slide: no amplification, one step of
+        // finger travel is one tile.
+        assert_eq!(slide_gain(0.0), 1.0);
+        assert_eq!(slide_gain(0.5), 1.0);
+        assert_eq!(slide_gain(0.8), 1.0);
+        // Fast swipe: capped amplification, never unbounded.
+        assert_eq!(slide_gain(3.0), 2.4);
+        assert_eq!(slide_gain(20.0), 2.4);
+        // Between: monotonic ramp.
+        let mid = slide_gain(1.9);
+        assert!(mid > 1.0 && mid < 2.4, "mid gain {mid}");
+        assert!(slide_gain(1.2) < slide_gain(2.4));
+        // Bad input fails to precise, never to amplified.
+        assert_eq!(slide_gain(f32::NAN), 1.0);
+        assert_eq!(slide_gain(-1.0), 1.0);
+    }
+
+    #[test]
+    fn highlight_custom_step_and_bad_step_fallback() {
+        // Tuned step: half the default travel per tile.
+        assert_eq!(map_highlight_step(8, 0, 0.04, 0.0, 0.04, 0.06), 1);
+        assert_eq!(map_highlight_step(8, 0, 0.12, 0.06, 0.04, 0.06), 7);
+        // Old 0.14 feel is still reachable through config.
+        assert_eq!(map_highlight_step(8, 0, 0.14, 0.0, 0.14, 0.20), 1);
+        // Bad steps fall back to defaults instead of NaN tiles.
+        assert_eq!(map_highlight_step(8, 0, MAP_STEP_X, 0.0, 0.0, -1.0), 1);
+        assert_eq!(
+            map_highlight_step(8, 0, MAP_STEP_X, 0.0, f32::NAN, f32::INFINITY),
+            1
+        );
     }
 
     #[test]

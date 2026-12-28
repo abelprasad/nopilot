@@ -112,6 +112,8 @@ animations = on
 window_map = on
 window_map_dwell_ms = 300
 window_map_tiles = 8
+window_map_slide = 0.075
+window_map_alt_trick = off
 ```
 
 Sliders are relative: finger position on the pad means nothing, only

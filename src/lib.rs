@@ -79,6 +79,17 @@ pub struct Config {
     pub window_map_dwell_ms: u64,
     /// Most tiles shown, clamped 2..=8.
     pub window_map_tiles: usize,
+    /// Slide travel per tile, fraction of pad width. Default
+    /// 0.075; smaller is faster. Fast swipes are amplified on
+    /// top of this (see window_map::slide_gain), slow slides
+    /// stay 1:1 so one tile is still pickable.
+    pub window_map_slide: f32,
+    /// Last-resort Alt key tap before switching, off by
+    /// default. Synthetic keys can trigger menus and chords
+    /// (Win+Shift is already held for the Copilot key), so
+    /// this only exists for a machine where every other
+    /// switch rung is refused.
+    pub window_map_alt_trick: bool,
 }
 
 impl Default for Config {
@@ -96,6 +107,8 @@ impl Default for Config {
             window_map: true,
             window_map_dwell_ms: 300,
             window_map_tiles: 8,
+            window_map_slide: window_map::MAP_STEP_X,
+            window_map_alt_trick: false,
         }
     }
 }
@@ -138,6 +151,16 @@ impl Config {
                     if let Ok(v) = value.parse::<usize>() {
                         cfg.window_map_tiles = v.clamp(2, 8);
                     }
+                }
+                "window_map_slide" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        if v.is_finite() {
+                            cfg.window_map_slide = v.clamp(0.04, 0.20);
+                        }
+                    }
+                }
+                "window_map_alt_trick" => {
+                    cfg.window_map_alt_trick = matches!(value, "on" | "true" | "1" | "yes")
                 }
                 "tap_movement" => {
                     if let Ok(v) = value.parse::<f32>() {
@@ -323,8 +346,6 @@ impl CenterTap {
 #[derive(Debug, Clone, Copy)]
 pub struct MapGesture {
     pub contact_id: u32,
-    anchor_x: f32,
-    anchor_y: f32,
     last_x: f32,
     last_y: f32,
     /// Frozen tile count, 0 while enumeration is pending.
@@ -342,21 +363,73 @@ pub struct MapGesture {
     /// queued during enumeration, or too soon after to have
     /// seen the tiles, never switches.
     opened_ms: u64,
+    /// Velocity-gained slide travel from the anchor. Slow
+    /// reports add their travel 1:1; fast reports add up to
+    /// 2.4x, so a swipe crosses pages while a deliberate
+    /// slide still picks one tile. Clamped to the grid so
+    /// reversing at an edge responds at once instead of
+    /// retracing overshoot, same rule as the sliders.
+    eff_dx: f32,
+    eff_dy: f32,
+    /// Per-tile travel for this gesture, from config at
+    /// dwell-open. Frozen with the tiles.
+    step_x: f32,
+    step_y: f32,
 }
 
 impl MapGesture {
-    fn track(&mut self, x: f32, y: f32) -> usize {
+    fn track(&mut self, x: f32, y: f32, at_ms: u64) -> usize {
+        let raw_dx = x - self.last_x;
+        let raw_dy = y - self.last_y;
+        // Speed from this report alone. The 10 ms floor keeps
+        // batched reports sharing one message timestamp from
+        // reading as infinite speed; an unknown clock or a
+        // long pause reads as slow and stays precise.
+        let gain = if at_ms > 0 && self.last_ms > 0 && at_ms >= self.last_ms {
+            let dt_ms = (at_ms - self.last_ms).max(10) as f32;
+            let dist = (raw_dx * raw_dx + raw_dy * raw_dy).sqrt();
+            window_map::slide_gain(dist / (dt_ms / 1000.0))
+        } else {
+            1.0
+        };
+        self.eff_dx += raw_dx * gain;
+        self.eff_dy += raw_dy * gain;
         self.last_x = x;
         self.last_y = y;
-        if self.count > 0 {
-            self.highlight = window_map::map_highlight(
-                self.count,
-                self.anchor_idx,
-                x - self.anchor_x,
-                y - self.anchor_y,
-            );
+        if at_ms > 0 {
+            self.last_ms = at_ms;
         }
+        self.recompute();
         self.highlight
+    }
+
+    /// Highlight from accumulated travel, clamped to the
+    /// frozen grid. Also clamps the stored travel to the
+    /// edge tile centers so edge reversal is immediate.
+    fn recompute(&mut self) {
+        if self.count == 0 {
+            return;
+        }
+        let cols = window_map::MAP_COLS.min(self.count) as i32;
+        let rows = window_map::map_rows(self.count) as i32;
+        let anchor_col = (self.anchor_idx % window_map::MAP_COLS) as i32;
+        let anchor_row = (self.anchor_idx / window_map::MAP_COLS) as i32;
+        self.eff_dx = self.eff_dx.clamp(
+            -anchor_col as f32 * self.step_x,
+            (cols - 1 - anchor_col) as f32 * self.step_x,
+        );
+        self.eff_dy = self.eff_dy.clamp(
+            -anchor_row as f32 * self.step_y,
+            (rows - 1 - anchor_row) as f32 * self.step_y,
+        );
+        self.highlight = window_map::map_highlight_step(
+            self.count,
+            self.anchor_idx,
+            self.eff_dx,
+            self.eff_dy,
+            self.step_x,
+            self.step_y,
+        );
     }
 }
 
@@ -645,13 +718,13 @@ impl Machine {
         if map.opened_ms > 0 && (at_ms == 0 || at_ms < map.opened_ms + 150) {
             return Effect::WindowMapClosed;
         }
+        // A lift position is one more slide report: it goes
+        // through the same velocity gain and grid clamp as
+        // every contact before it, never a raw recompute that
+        // would undo a fast swipe at the last instant.
+        let mut map = *map;
         let highlight = match pos {
-            Some((x, y)) => window_map::map_highlight(
-                map.count,
-                map.anchor_idx,
-                x - map.anchor_x,
-                y - map.anchor_y,
-            ),
+            Some((x, y)) => map.track(x, y, at_ms),
             None => map.highlight,
         };
         if highlight == map.current || (map.current > map.count && highlight == map.anchor_idx) {
@@ -688,26 +761,31 @@ impl Machine {
         if tap.peak_travel > cfg.tap_movement {
             return Effect::None;
         }
-        self.open_map(tap)
+        self.open_map(tap, at_ms, cfg)
     }
 
-    fn open_map(&mut self, tap: CenterTap) -> Effect {
+    fn open_map(&mut self, tap: CenterTap, at_ms: u64, cfg: &Config) -> Effect {
         self.tap = None;
         self.map = Some(MapGesture {
             contact_id: tap.contact_id,
             // Anchor where the finger dwelled, not where it
             // landed: drift inside tap_movement must not
-            // preselect a tile.
-            anchor_x: tap.last_x,
-            anchor_y: tap.last_y,
+            // preselect a tile. Travel accumulates from here.
             last_x: tap.last_x,
             last_y: tap.last_y,
             count: 0,
             current: 0,
             anchor_idx: 0,
             highlight: 0,
-            last_ms: tap.start_ms,
+            // Dwell tick, not contact start: the first slide
+            // report's speed is measured from the dwell, so
+            // a quick first move reads as the swipe it is.
+            last_ms: at_ms,
             opened_ms: 0,
+            eff_dx: 0.0,
+            eff_dy: 0.0,
+            step_x: cfg.window_map_slide,
+            step_y: cfg.window_map_slide * window_map::MAP_STEP_Y / window_map::MAP_STEP_X,
         });
         Effect::WindowMapOpen
     }
@@ -723,8 +801,9 @@ impl Machine {
             map.current = current;
             map.opened_ms = opened_ms;
             map.anchor_idx = if current < count { current } else { 0 };
-            let (x, y) = (map.last_x, map.last_y);
-            map.track(x, y);
+            // Travel during enumeration already accumulated;
+            // clamp it to the real grid and highlight.
+            map.recompute();
         }
     }
 
@@ -816,12 +895,7 @@ impl Machine {
                         let after = self
                             .map
                             .as_mut()
-                            .map(|m| {
-                                if c.at_ms > 0 {
-                                    m.last_ms = c.at_ms;
-                                }
-                                m.track(c.x, c.y)
-                            })
+                            .map(|m| m.track(c.x, c.y, c.at_ms))
                             .unwrap_or(before);
                         return if after != before {
                             Effect::WindowMapHighlight(after)
@@ -905,7 +979,7 @@ impl Machine {
                                 // Dwell: Window map claims the
                                 // contact, media locks out.
                                 let pending = self.tap.take().unwrap();
-                                return self.open_map(pending);
+                                return self.open_map(pending, c.at_ms, cfg);
                             }
                             if edge_at(c.x, cfg).is_some()
                                 || c.at_ms == 0
@@ -2199,19 +2273,23 @@ mod tests {
         m.arm();
         open_map(&mut m, &cfg, 8, 0);
         assert_eq!(m.map.map(|g| g.highlight), Some(0));
-        // Slide right two tiles, down a row: highlight follows.
+        // Slow slide right two tiles, down a row: one step
+        // of travel (0.075) per tile, highlight follows.
         assert_eq!(
-            m.contact(tap_at(1, 0.64, 0.5, true, 1400), (0.5, 0.5), &cfg),
+            m.contact(tap_at(1, 0.575, 0.5, true, 1450), (0.5, 0.5), &cfg),
             Effect::WindowMapHighlight(1)
         );
-        m.contact(tap_at(1, 0.71, 0.6, true, 1450), (0.5, 0.5), &cfg);
         assert_eq!(
-            m.contact(tap_at(1, 0.78, 0.7, true, 1500), (0.5, 0.5), &cfg),
+            m.contact(tap_at(1, 0.65, 0.5, true, 1600), (0.5, 0.5), &cfg),
+            Effect::WindowMapHighlight(2)
+        );
+        assert_eq!(
+            m.contact(tap_at(1, 0.65, 0.61, true, 1750), (0.5, 0.5), &cfg),
             Effect::WindowMapHighlight(6)
         );
         // Lift switches to the highlighted frozen index.
         assert_eq!(
-            m.lift_contact(1, 1600, None, &cfg),
+            m.lift_contact(1, 1850, None, &cfg),
             Effect::WindowMapSwitch(6)
         );
         assert!(m.map.is_none());
@@ -2227,9 +2305,9 @@ mod tests {
         open_map(&mut m, &cfg, 8, 2);
         assert_eq!(m.lift_contact(1, 1400, None, &cfg), Effect::WindowMapClosed);
         open_map(&mut m, &cfg, 8, 2);
-        m.contact(tap_at(1, 0.64, 0.5, true, 1400), (0.5, 0.5), &cfg);
-        m.contact(tap_at(1, 0.5, 0.5, true, 1500), (0.5, 0.5), &cfg);
-        assert_eq!(m.lift_contact(1, 1600, None, &cfg), Effect::WindowMapClosed);
+        m.contact(tap_at(1, 0.575, 0.5, true, 1450), (0.5, 0.5), &cfg);
+        m.contact(tap_at(1, 0.5, 0.5, true, 1600), (0.5, 0.5), &cfg);
+        assert_eq!(m.lift_contact(1, 1700, None, &cfg), Effect::WindowMapClosed);
     }
 
     #[test]
@@ -2269,13 +2347,14 @@ mod tests {
         assert!(m.map.is_none());
         // After the dwell, a fast slide is tile selection,
         // never a skip, even lifting inside flick time of
-        // the slide itself.
+        // the slide itself. Velocity gain carries the swipe
+        // to the edge column.
         open_map(&mut m, &cfg, 8, 0);
-        m.contact(tap_at(1, 0.64, 0.5, true, 1350), (0.5, 0.5), &cfg);
-        m.contact(tap_at(1, 0.78, 0.5, true, 1400), (0.5, 0.5), &cfg);
+        m.contact(tap_at(1, 0.575, 0.5, true, 1350), (0.5, 0.5), &cfg);
+        m.contact(tap_at(1, 0.65, 0.5, true, 1400), (0.5, 0.5), &cfg);
         assert_eq!(
             m.lift_contact(1, 1500, None, &cfg),
-            Effect::WindowMapSwitch(2)
+            Effect::WindowMapSwitch(3)
         );
     }
 
@@ -2286,7 +2365,7 @@ mod tests {
         let mut m = Machine::default();
         m.arm();
         open_map(&mut m, &cfg, 8, 0);
-        m.contact(tap_at(1, 0.64, 0.5, true, 1400), (0.5, 0.5), &cfg);
+        m.contact(tap_at(1, 0.575, 0.5, true, 1450), (0.5, 0.5), &cfg);
         assert_eq!(
             m.contact(tap_at(2, 0.6, 0.6, true, 1450), (0.5, 0.5), &cfg),
             Effect::WindowMapClosed
@@ -2306,7 +2385,7 @@ mod tests {
         let mut m = Machine::default();
         m.arm();
         open_map(&mut m, &cfg, 8, 0);
-        m.contact(tap_at(1, 0.64, 0.5, true, 1400), (0.5, 0.5), &cfg);
+        m.contact(tap_at(1, 0.575, 0.5, true, 1450), (0.5, 0.5), &cfg);
         assert_eq!(m.lift_contact(9, 1500, None, &cfg), Effect::WindowMapClosed);
         // Multi-contact report cancels too.
         let mut m = Machine::default();
@@ -2319,7 +2398,7 @@ mod tests {
         let mut m = Machine::default();
         m.arm();
         open_map(&mut m, &cfg, 8, 0);
-        m.contact(tap_at(1, 0.64, 0.5, true, 1400), (0.5, 0.5), &cfg);
+        m.contact(tap_at(1, 0.575, 0.5, true, 1450), (0.5, 0.5), &cfg);
         assert_eq!(m.disarm(), Effect::Disarmed);
         assert!(m.map.is_none());
         assert_eq!(m.lift_contact(1, 1500, None, &cfg), Effect::None);
@@ -2333,7 +2412,7 @@ mod tests {
         );
         m.map_failed(1300);
         assert_eq!(
-            m.contact(tap_at(1, 0.64, 0.5, true, 1400), (0.5, 0.5), &cfg),
+            m.contact(tap_at(1, 0.575, 0.5, true, 1450), (0.5, 0.5), &cfg),
             Effect::None
         );
         m.lift_contact(1, 1500, None, &cfg);
@@ -2349,9 +2428,9 @@ mod tests {
         open_map(&mut m, &cfg, 8, 0);
         // Slide into the right edge strip: highlight clamps
         // to the last column, no volume change.
-        m.contact(tap_at(1, 0.64, 0.5, true, 1350), (0.5, 0.5), &cfg);
-        m.contact(tap_at(1, 0.78, 0.5, true, 1400), (0.5, 0.5), &cfg);
-        m.contact(tap_at(1, 0.90, 0.5, true, 1450), (0.5, 0.5), &cfg);
+        m.contact(tap_at(1, 0.575, 0.5, true, 1350), (0.5, 0.5), &cfg);
+        m.contact(tap_at(1, 0.65, 0.5, true, 1400), (0.5, 0.5), &cfg);
+        m.contact(tap_at(1, 0.80, 0.5, true, 1450), (0.5, 0.5), &cfg);
         m.contact(tap_at(1, 0.97, 0.5, true, 1500), (0.5, 0.5), &cfg);
         assert_eq!(m.map.map(|g| g.highlight), Some(3));
         assert!(m.slide.is_none());
@@ -2392,7 +2471,7 @@ mod tests {
         m.contact(tap_at(1, 0.5, 0.5, true, 1000), (0.5, 0.5), &cfg);
         assert_eq!(m.lift_contact(1, 1100, None, &cfg), Effect::None);
         open_map(&mut m, &cfg, 4, 0);
-        m.contact(tap_at(1, 0.64, 0.5, true, 1400), (0.5, 0.5), &cfg);
+        m.contact(tap_at(1, 0.575, 0.5, true, 1450), (0.5, 0.5), &cfg);
         assert_eq!(
             m.lift_contact(1, 1500, None, &cfg),
             Effect::WindowMapSwitch(1)
@@ -2434,6 +2513,71 @@ mod tests {
         assert!(cfg.window_map);
         assert_eq!(cfg.window_map_dwell_ms, 300);
         assert_eq!(cfg.window_map_tiles, 8);
+        assert_eq!(cfg.window_map_slide, window_map::MAP_STEP_X);
+        assert!(!cfg.window_map_alt_trick, "Alt tap is opt-in only");
+        let cfg = Config::parse("window_map_slide = 0.14\nwindow_map_alt_trick = on\n");
+        assert_eq!(cfg.window_map_slide, 0.14);
+        assert!(cfg.window_map_alt_trick);
+        let cfg = Config::parse("window_map_slide = 0.001\n");
+        assert_eq!(cfg.window_map_slide, 0.04);
+        let cfg = Config::parse("window_map_slide = 9\n");
+        assert_eq!(cfg.window_map_slide, 0.20);
+    }
+
+    #[test]
+    fn window_map_slow_slide_precise_fast_swipe_crosses() {
+        let cfg = Config::default();
+        // Slow: 0.03 of travel per 100 ms report is 1:1.
+        // Half a step does not move the highlight yet, a
+        // full step moves exactly one tile.
+        let mut m = Machine::default();
+        m.arm();
+        open_map(&mut m, &cfg, 8, 0);
+        assert_eq!(
+            m.contact(tap_at(1, 0.53, 0.5, true, 1400), (0.5, 0.5), &cfg),
+            Effect::None
+        );
+        assert_eq!(
+            m.contact(tap_at(1, 0.56, 0.5, true, 1500), (0.5, 0.5), &cfg),
+            Effect::WindowMapHighlight(1)
+        );
+        assert_eq!(
+            m.contact(tap_at(1, 0.59, 0.5, true, 1600), (0.5, 0.5), &cfg),
+            Effect::None
+        );
+        assert_eq!(
+            m.contact(tap_at(1, 0.62, 0.5, true, 1700), (0.5, 0.5), &cfg),
+            Effect::WindowMapHighlight(2)
+        );
+        // Same raw travel (0.15) as one fast swipe crosses
+        // to the edge column instead of stopping at tile 2.
+        let mut m = Machine::default();
+        m.arm();
+        open_map(&mut m, &cfg, 8, 0);
+        assert_eq!(
+            m.contact(tap_at(1, 0.65, 0.5, true, 1350), (0.5, 0.5), &cfg),
+            Effect::WindowMapHighlight(3)
+        );
+        // Reversing from the clamped edge responds at once:
+        // overshoot was discarded, not stored to retrace.
+        assert_eq!(
+            m.contact(tap_at(1, 0.61, 0.5, true, 1450), (0.5, 0.5), &cfg),
+            Effect::WindowMapHighlight(2)
+        );
+        assert_eq!(
+            m.lift_contact(1, 1550, None, &cfg),
+            Effect::WindowMapSwitch(2)
+        );
+        // A lift carrying a position uses the same gained
+        // travel, so the final report cannot undo a swipe.
+        let mut m = Machine::default();
+        m.arm();
+        open_map(&mut m, &cfg, 8, 0);
+        m.contact(tap_at(1, 0.575, 0.5, true, 1450), (0.5, 0.5), &cfg);
+        assert_eq!(
+            m.contact(tap_at(1, 0.65, 0.5, false, 1600), (0.5, 0.5), &cfg),
+            Effect::WindowMapSwitch(2)
+        );
     }
 
     #[test]
@@ -2463,7 +2607,7 @@ mod tests {
         let mut m = Machine::default();
         m.arm();
         open_map(&mut m, &cfg, 8, 0);
-        m.contact(tap_at(1, 0.64, 0.5, true, 1350), (0.5, 0.5), &cfg);
+        m.contact(tap_at(1, 0.575, 0.5, true, 1350), (0.5, 0.5), &cfg);
         assert_eq!(m.lift_contact(1, 1400, None, &cfg), Effect::WindowMapClosed);
         // Wandered contact held past the old lock expiry
         // stays locked while it keeps reporting: no late
