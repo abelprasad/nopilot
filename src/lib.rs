@@ -401,7 +401,12 @@ impl Machine {
         }
         if let Some(tap) = self.tap.take() {
             self.block_tap(tap.contact_id, at_ms);
-            self.block_tap(id, at_ms);
+            // An edge second finger is a slider grab, not
+            // media: cancel the center gesture but never lock
+            // the edge contact out of its slide.
+            if id != tap.contact_id && edge_at(x, cfg).is_none() {
+                self.block_tap(id, at_ms);
+            }
             self.multi_lock_at_ms = Some(at_ms);
         } else if edge_at(x, cfg).is_none() {
             self.block_tap(id, at_ms);
@@ -573,10 +578,19 @@ impl Machine {
                             // report was missed: this is a fresh
                             // contact, fall through to grab/tap.
                             self.tap = None;
+                        } else if edge_at(c.x, cfg).is_some() {
+                            // Second finger on an edge: slider
+                            // grab wins. Cancel the center
+                            // gesture, lock only its finger, and
+                            // fall through so this contact grabs
+                            // the slide immediately.
+                            self.tap = None;
+                            self.block_tap(tap.contact_id, c.at_ms);
+                            self.media_locked = true;
                         } else {
                             // Second finger, or the contact ID
-                            // changed mid-tap. Cancel, lock both
-                            // out, media locked until all lift.
+                            // changed mid-gesture. Cancel, lock
+                            // both out, media locked until lift.
                             self.tap = None;
                             self.block_tap(tap.contact_id, c.at_ms);
                             self.block_tap(c.id, c.at_ms);
@@ -596,20 +610,25 @@ impl Machine {
                         if tap_age >= 1000 && edge_at(c.x, cfg).is_some() {
                             self.tap = None;
                         } else {
-                            // Movement alone never cancels: the
-                            // contact may still become a flick,
-                            // and lift resolves tap vs flick vs
-                            // nothing. Edge drift, a dwell, or a
-                            // bad clock cancel and lock it out.
+                            // Movement alone never cancels while
+                            // flicks are on: the contact may still
+                            // become one, and lift resolves tap vs
+                            // flick vs nothing. Edge drift, a
+                            // dwell, or a bad clock cancel and lock
+                            // it out. Flicks off keeps the old
+                            // tap-only movement cancel.
+                            if let Some(pending) = &mut self.tap {
+                                pending.track(c.x, c.y);
+                            }
+                            let peak = self.tap.map(|t| t.peak_travel).unwrap_or(0.0);
                             if edge_at(c.x, cfg).is_some()
                                 || c.at_ms == 0
                                 || c.at_ms < tap.start_ms
                                 || tap_age >= TAP_DWELL_MS
+                                || (!cfg.now_playing_flicks && peak > cfg.tap_movement)
                             {
                                 self.tap = None;
                                 self.block_tap(c.id, c.at_ms);
-                            } else if let Some(pending) = &mut self.tap {
-                                pending.track(c.x, c.y);
                             }
                             return Effect::None;
                         }
@@ -1522,15 +1541,15 @@ mod tests {
         // Both lifted: the next clean single tap fires.
         m.contact(tap_at(3, 0.5, 0.5, true, 2000), (0.5, 0.5), &cfg);
         assert_eq!(m.lift_contact(3, 2100, None, &cfg), Effect::CenterTap);
-        // Second finger on an edge during a tap grabs no slider.
+        // Second finger on an edge during a tap: slider grab
+        // wins, tap cancels, no media fires.
         m.contact(tap_at(4, 0.5, 0.5, true, 3000), (0.5, 0.5), &cfg);
         assert_eq!(
             m.contact(tap_at(5, 0.95, 0.5, true, 3050), (0.5, 0.5), &cfg),
-            Effect::None
+            Effect::SetLevel(Edge::Volume, 0.5)
         );
-        assert!(m.slide.is_none(), "second finger must not grab volume");
+        assert!(m.tap.is_none(), "edge grab must cancel the tap");
         assert_eq!(m.lift_contact(4, 3100, None, &cfg), Effect::None);
-        assert_eq!(m.lift_contact(5, 3150, None, &cfg), Effect::None);
     }
 
     #[test]
@@ -1767,6 +1786,16 @@ mod tests {
         m.contact(tap_at(4, 0.90, 0.5, true, 3100), (0.5, 0.5), &cfg);
         assert!(m.tap.is_none(), "edge drift must cancel");
         assert_eq!(m.lift_contact(4, 3150, None, &cfg), Effect::None);
+        // Center contact sliding, second finger grabs the
+        // edge: slide works at once, flick cancelled.
+        m.contact(tap_at(7, 0.5, 0.5, true, 6000), (0.5, 0.5), &cfg);
+        m.contact(tap_at(7, 0.56, 0.5, true, 6050), (0.5, 0.5), &cfg);
+        assert_eq!(
+            m.contact(tap_at(8, 0.95, 0.5, true, 6120), (0.5, 0.5), &cfg),
+            Effect::SetLevel(Edge::Volume, 0.5)
+        );
+        assert!(m.tap.is_none());
+        m.lift();
         // Flicks off: same motion fires nothing, tap still on.
         let off = Config {
             now_playing_flicks: false,

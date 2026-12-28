@@ -210,7 +210,12 @@ impl Snapshot {
     /// Flick direction for what the row shows, only when the
     /// displayed session reports that direction enabled.
     pub fn flick_action(&self, next: bool) -> Option<MediaAction> {
-        if self.title.is_empty() || self.status.is_none() {
+        if self.title.is_empty()
+            || !matches!(
+                self.status,
+                Some(PlaybackStatus::Playing) | Some(PlaybackStatus::Paused)
+            )
+        {
             return None;
         }
         match (next, self.next_enabled, self.prev_enabled) {
