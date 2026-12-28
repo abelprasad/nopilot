@@ -32,6 +32,7 @@ const WM_TRAY: u32 = WM_APP + 1;
 pub const WM_RESTART_QUIT: u32 = WM_APP + 2;
 const WM_ARM: u32 = WM_APP + 3;
 const WM_DISARM: u32 = WM_APP + 4;
+const WM_MEDIA_SNAPSHOT: u32 = crate::media::WM_MEDIA_SNAPSHOT;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_MOUSEHWHEEL: u32 = 0x020E;
 
@@ -2166,6 +2167,7 @@ pub fn selftest() -> i32 {
             GetTickCount64(),
         );
     }
+    out += &crate::media::selftest_lines();
     out += "--- gesture trace ---\n";
     out += &gesture_trace_report();
     out += if all_ok {
@@ -2335,6 +2337,12 @@ struct State {
     // is still physically held: F23 auto-repeat must not re-arm
     // (and re-freeze the cursor) until the key is released.
     arm_suppressed: bool,
+    // Now-playing worker, spawned lazily on first arm when the
+    // config row is on. Snapshot is plain data from the worker;
+    // generation drops stale replies from a previous arm.
+    media: Option<crate::media::MediaWorker>,
+    media_snapshot: nopilot::now_playing::Snapshot,
+    media_generation: u64,
     x_range: (i32, i32),
     y_range: (i32, i32),
     kb_hook: HHOOK,
@@ -2412,7 +2420,8 @@ fn sample_stats(force: bool) {
     }
 }
 
-/// Compact overlay only: simple sliders + stats rings, 300x204
+/// Compact overlay only: simple sliders + now-playing row +
+/// stats rings, 300x204 (300x228 with the row on),
 /// logical px, scaled by window DPI so text never clips.
 fn resize_overlay() {
     let st = state();
@@ -2423,7 +2432,7 @@ fn resize_overlay() {
     let dpi = unsafe { GetDpiForWindow(st.overlay) };
     let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
     let w = (300.0 * scale).round() as i32;
-    let h = (204.0 * scale).round() as i32;
+    let h = (nopilot::overlay::overlay_h(st.cfg.now_playing) as f32 * scale).round() as i32;
     unsafe {
         // SWP_NOZORDER | SWP_NOACTIVATE
         SetWindowPos(
@@ -2509,6 +2518,17 @@ fn apply(effect: Effect) {
     match effect {
         Effect::None => {}
         Effect::Armed => unsafe {
+            if st.cfg.now_playing {
+                // Lazy spawn on first arm; hook/UI never block on
+                // WinRT, the snapshot lands via WM_MEDIA_SNAPSHOT.
+                if st.media.is_none() {
+                    st.media = Some(crate::media::MediaWorker::spawn(st.main_hwnd as usize));
+                }
+                st.media_generation += 1;
+                if let Some(worker) = &st.media {
+                    worker.sample(st.media_generation);
+                }
+            }
             st.fade_step = 0;
             st.active_edge = None;
             sample_stats(true);
@@ -2557,6 +2577,9 @@ fn apply(effect: Effect) {
             }
         },
         Effect::Disarmed => unsafe {
+            if let Some(worker) = &st.media {
+                worker.release();
+            }
             ARMED.store(false, SeqCst);
             trace_line(format!(
                 "disarm wheel_swallowed={} move_swallowed={}",
@@ -3173,6 +3196,7 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
             memory_pct: st.stats.ram_pct,
             battery_pct: st.stats.battery_pct,
             charging: st.stats.plugged,
+            now_playing: st.cfg.now_playing,
         };
         let (pw, ph, pixels) = nopilot::overlay::render(&ostate, scale_f);
 
@@ -3361,6 +3385,67 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
             );
         }
 
+        // Everything below the now-playing row shifts down by
+        // its height; slider rows above never move.
+        let dy = if st.cfg.now_playing {
+            nopilot::overlay::NOW_PLAYING_H as i32
+        } else {
+            0
+        };
+
+        // Now-playing row: glyph + "Title — Artist", dim when
+        // nothing plays. Read-only this release; no gestures.
+        if st.cfg.now_playing {
+            let snap = &st.media_snapshot;
+            let baseline = nopilot::overlay::NOW_PLAYING_BASELINE;
+            if snap.status.is_none() {
+                draw_center("\u{E8D6}", 28, baseline, 12, font_icon, TEXT_DIM);
+                draw(
+                    "Nothing playing",
+                    44,
+                    280,
+                    baseline,
+                    0x0,
+                    font_name,
+                    TEXT_DIM,
+                );
+            } else {
+                // MDL2: E768 play triangle shown while paused
+                // (tap target later), E769 pause bars while playing.
+                let glyph = if snap.is_playing() {
+                    "\u{E769}"
+                } else {
+                    "\u{E768}"
+                };
+                draw_center(glyph, 28, baseline, 12, font_icon, TEXT1);
+                // Source label only when more than one session
+                // exists, so a browser hijack explains itself.
+                let label_w = if snap.session_count > 1 {
+                    draw(
+                        &snap.source_label,
+                        220,
+                        280,
+                        baseline,
+                        0x2,
+                        font_caption,
+                        TEXT2,
+                    );
+                    64
+                } else {
+                    0
+                };
+                draw(
+                    &snap.row_text(42),
+                    44,
+                    280 - label_w,
+                    baseline,
+                    0x0,
+                    font_name,
+                    TEXT1,
+                );
+            }
+        }
+
         // Ring values + captions. Centers shared with rasterizer.
         let centers = nopilot::overlay::ring_centers(st.stats.battery_pct.is_some());
         let cpu_text = nopilot::overlay::ring_value_text(st.stats.cpu_pct);
@@ -3390,7 +3475,7 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
         }
         for (i, (value, caption, vcolor, ccolor)) in ring_labels.iter().enumerate() {
             let cx = centers[i] as i32;
-            draw_center(value, cx, 137, 26, font_ring, *vcolor);
+            draw_center(value, cx, 137 + dy, 26, font_ring, *vcolor);
             // Plugged in: bolt glyph left of the caption, group
             // centered on the ring.
             if i == 2 && st.stats.plugged {
@@ -3400,18 +3485,18 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                 GetTextExtentPoint32W(mem, ct.as_ptr(), ct.len() as i32 - 1, &mut extent);
                 let text_w = (extent.x as f32 / scale_f) as i32;
                 let gx = cx - (12 + 2 + text_w) / 2;
-                draw_center("\u{E945}", gx + 6, 168, 8, font_wifi_icon, GREEN);
+                draw_center("\u{E945}", gx + 6, 168 + dy, 8, font_wifi_icon, GREEN);
                 draw(
                     caption,
                     gx + 14,
                     gx + 14 + 80,
-                    168,
+                    168 + dy,
                     0x0,
                     font_caption,
                     *ccolor,
                 );
             } else {
-                draw_center(caption, cx, 168, 40, font_caption, *ccolor);
+                draw_center(caption, cx, 168 + dy, 40, font_caption, *ccolor);
             }
         }
 
@@ -3454,8 +3539,16 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
             GetTextExtentPoint32W(mem, wt.as_ptr(), wt.len() as i32 - 1, &mut extent);
             let text_w = ((extent.x as f32 / scale_f) as i32).min(64);
             let gx = cx - (14 + 4 + text_w) / 2;
-            draw_center(glyph, gx + 7, 190, 10, font_wifi_icon, TEXT2);
-            draw(text, gx + 18, gx + 18 + 64, 190, 0x0, font_caption, TEXT2);
+            draw_center(glyph, gx + 7, 190 + dy, 10, font_wifi_icon, TEXT2);
+            draw(
+                text,
+                gx + 18,
+                gx + 18 + 64,
+                190 + dy,
+                0x0,
+                font_caption,
+                TEXT2,
+            );
         }
 
         BitBlt(hdc, 0, 0, pw as i32, ph as i32, mem, 0, 0, 0x00CC_0020); // SRCCOPY
@@ -3793,6 +3886,23 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
             apply(e);
             0
         }
+        WM_MEDIA_SNAPSHOT => {
+            let st = state();
+            if let Some(worker) = &st.media {
+                while let Ok(reply) = worker.replies.try_recv() {
+                    if reply.generation == st.media_generation {
+                        if let Some(err) = &reply.error {
+                            trace_line(format!("now-playing sample error: {err}"));
+                        }
+                        st.media_snapshot = reply.snapshot;
+                    }
+                }
+            }
+            if st.machine.armed && !st.overlay.is_null() {
+                InvalidateRect(st.overlay, null(), 1);
+            }
+            0
+        }
         WM_RESTART_QUIT => {
             // Updater launched the new version; leave the tray cleanly.
             tray(h, false);
@@ -3830,7 +3940,7 @@ fn load_config() -> Config {
             }
             let _ = std::fs::write(
                 &path,
-                "# NoPilot config\n# arm_key = copilot | caps\narm_key = copilot\nedge_fraction = 0.12\nsensitivity = 1.0\n",
+                "# NoPilot config\n# arm_key = copilot | caps\narm_key = copilot\nedge_fraction = 0.12\nsensitivity = 1.0\n# now_playing = on | off (row in the overlay)\nnow_playing = on\n",
             );
             Config::default()
         }
@@ -3904,6 +4014,9 @@ pub fn run(probe: bool) -> i32 {
             trace: std::collections::VecDeque::new(),
             trace_seq: 0,
             arm_suppressed: false,
+            media: None,
+            media_snapshot: nopilot::now_playing::Snapshot::default(),
+            media_generation: 0,
             device: null_mut(),
             x_range: (0, 1000),
             y_range: (0, 1000),
