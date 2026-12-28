@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.2.23
+
+- Fix: pausing YouTube no longer hands the row to Spotify.
+  The pick rule had a Spotify-wins tie-break, so with both
+  apps paused the row flipped to Spotify and the next tap
+  started it. Controls now stick to the session that was
+  most recently playing or last controlled, remembered in
+  memory only, so pause and play round-trip the same app
+  across arms. No brand preference anywhere in the pick.
+
 ## 0.2.22
 
 - Center flicks: hold Copilot, flick right in the center of

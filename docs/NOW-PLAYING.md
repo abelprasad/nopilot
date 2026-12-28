@@ -92,8 +92,14 @@ capped (400 ms reads, 1000 ms commands) and cancelled on
 timeout. Every failure becomes the dim row; the sliders
 never depend on this module.
 
-Pick rule: playing first, Spotify wins a playing tie over a
-browser, then the current session, then the first titled one.
+Pick rule: a playing session first (the sticky one if several
+play), then the sticky session, then the current session, then
+the first titled one. Sticky is the source app id of the
+session most recently playing or last controlled, kept in
+memory only and surviving disarm, so pause and play round-trip
+the same app. It replaced a Spotify-wins tie-break that
+flipped the row to a paused Spotify after pausing YouTube and
+started Spotify on the next tap. No brand preference anywhere.
 Source label shows only when more than one session exists.
 
 ## Animations
