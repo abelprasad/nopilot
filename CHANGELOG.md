@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.20
+
+- Now playing row: hold the Copilot key and the overlay shows
+  the current track between the sliders and the rings, play or
+  pause glyph plus title and artist. Read-only for now, no
+  controls yet. Sampled when the overlay opens, released when
+  it closes, nothing polls in the background. When nothing is
+  playing the row dims instead of disappearing, so the card
+  never changes height. Playing session wins; Spotify wins a
+  tie. Turn it off with `now_playing = off` in config, and the
+  card goes back to its original height.
+- Still zero dependencies: the Windows media-session interface
+  layouts are generated with windows-bindgen and committed, the
+  worker thread owns every media call so the key hook never
+  blocks, and any media error just shows the dim row. Titles
+  and artist names never go to logs or the self-test report.
+
 ## 0.2.19
 
 - Percent signs in the circles: CPU, Memory, and Battery ring
