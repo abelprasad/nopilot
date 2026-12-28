@@ -623,11 +623,14 @@ pub fn switch_to(hwnd: usize, alt_trick: bool) -> SwitchReport {
             // before asking for foreground: the old ladder
             // foregrounded a still-minimized window in the
             // same instant and verified 30 ms later, so the
-            // restore raced the verify and lost.
+            // restore raced the verify and lost. Waits are
+            // budgeted: the hooks live on this thread, and a
+            // failed switch must stay well under the
+            // low-level hook timeout.
             let ret = ShowWindowAsync(target, SW_RESTORE);
             codes.restore = Some((ret, GetLastError()));
             if !hung_t {
-                for _ in 0..8 {
+                for _ in 0..6 {
                     if IsIconic(target) == 0 {
                         break;
                     }
@@ -641,13 +644,13 @@ pub fn switch_to(hwnd: usize, alt_trick: bool) -> SwitchReport {
         // Rung 1: plain call. Works when we happen to hold
         // foreground rights already.
         codes.plain = Some(try_foreground(focus));
-        if poll_fg(target, focus, 2) {
+        if poll_fg(target, focus, 1) {
             finish!(true, "plain");
         }
         // Rung 2: become the last input sender, ask again.
         codes.noop = Some(send_noop_input());
         codes.noop_fg = Some(try_foreground(focus));
-        if poll_fg(target, focus, 2) {
+        if poll_fg(target, focus, 1) {
             finish!(true, "noop");
         }
         // Rung 3: share the foreground thread's input queue.
@@ -659,7 +662,7 @@ pub fn switch_to(hwnd: usize, alt_trick: bool) -> SwitchReport {
             let (att, fg) = attach_attempt(thread, target, focus);
             codes.att_fg = att;
             codes.attfg_fg = fg;
-            if fg.is_some() && poll_fg(target, focus, 2) {
+            if fg.is_some() && poll_fg(target, focus, 1) {
                 finish!(true, "attach_fg");
             }
         }
@@ -670,7 +673,7 @@ pub fn switch_to(hwnd: usize, alt_trick: bool) -> SwitchReport {
             let (att, fg) = attach_attempt(thread, target, focus);
             codes.att_tg = att;
             codes.atttg_fg = fg;
-            if fg.is_some() && poll_fg(target, focus, 2) {
+            if fg.is_some() && poll_fg(target, focus, 1) {
                 finish!(true, "attach_tg");
             }
         }
@@ -688,7 +691,7 @@ pub fn switch_to(hwnd: usize, alt_trick: bool) -> SwitchReport {
             SetWindowPos(target, notopmost, 0, 0, 0, 0, SWP_RAISE);
             BringWindowToTop(target);
             codes.top_fg = Some(try_foreground(focus));
-            if poll_fg(target, focus, 2) {
+            if poll_fg(target, focus, 1) {
                 finish!(true, "topmost");
             }
         }
@@ -699,26 +702,26 @@ pub fn switch_to(hwnd: usize, alt_trick: bool) -> SwitchReport {
         // windows and a modal dialog comes with its owner.
         SwitchToThisWindow(target, 1);
         codes.switchto = Some((1, GetLastError()));
-        if poll_fg(target, focus, 6) {
+        if poll_fg(target, focus, 4) {
             finish!(true, "switchto");
         }
         // Rung 7: Alt tap, only when config opted in.
         if alt_trick {
             codes.alt = Some(send_alt_tap());
             codes.alt_fg = Some(try_foreground(focus));
-            if poll_fg(target, focus, 2) {
+            if poll_fg(target, focus, 1) {
                 finish!(true, "alt");
             }
         }
         // Rung 8: one retry after a beat. Covers a restore
         // or activation that was still in flight through
         // every rung above. One retry, never a storm.
-        Sleep(50);
+        Sleep(40);
         if IsIconic(target) != 0 {
             ShowWindowAsync(target, SW_RESTORE);
         }
         codes.retry = Some(try_foreground(focus));
-        if poll_fg(target, focus, 3) {
+        if poll_fg(target, focus, 2) {
             finish!(true, "retry");
         }
         finish!(false, "none")

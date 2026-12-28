@@ -85,7 +85,7 @@ pass runs. Every rung verifies against
 `GetForegroundWindow` (focus window, tile window, or its
 root owner) and stops at the first success:
 
-1. Minimized: async restore, then wait up to 80 ms for
+1. Minimized: async restore, then wait up to 60 ms for
    the restore to land before asking for foreground.
    Foregrounding a still-minimized window races the
    restore and loses.
@@ -108,7 +108,7 @@ root owner) and stops at the first success:
    by default: Win+Shift is already held, so it is a
    synthetic chord and Alt can wake menu bars. It exists
    for a machine that refuses every cleaner rung.
-8. One retry after 50 ms, for a restore or activation
+8. One retry after 40 ms, for a restore or activation
    still in flight. One retry, never a storm.
 
 `AllowSetForegroundWindow` is not a rung: it grants
