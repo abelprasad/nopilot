@@ -13,8 +13,30 @@ use crate::Edge;
 
 pub const OVERLAY_W: u32 = 300;
 pub const OVERLAY_H: u32 = 204;
+/// Extra card height for the now-playing row between the
+/// sliders and the stats rings. The row always renders (dim
+/// when nothing plays) so the card height never jumps.
+pub const NOW_PLAYING_H: u32 = 24;
+/// Now-playing text baseline (96-DPI px), shared with text pass.
+pub const NOW_PLAYING_BASELINE: i32 = 114;
 /// Ring center y (96-DPI px), shared with the text pass.
 pub const RING_CY: f32 = 132.0;
+
+pub fn overlay_h(now_playing: bool) -> u32 {
+    if now_playing {
+        OVERLAY_H + NOW_PLAYING_H
+    } else {
+        OVERLAY_H
+    }
+}
+
+pub fn ring_cy(now_playing: bool) -> f32 {
+    if now_playing {
+        RING_CY + NOW_PLAYING_H as f32
+    } else {
+        RING_CY
+    }
+}
 /// Slider bar geometry (96-DPI px), shared with the text pass.
 pub const BAR_X: f32 = 20.0;
 pub const BAR_W: f32 = 260.0;
@@ -31,6 +53,8 @@ pub struct OverlayState {
     pub memory_pct: u32,
     pub battery_pct: Option<u8>,
     pub charging: bool,
+    /// Show the now-playing row (card grows by NOW_PLAYING_H).
+    pub now_playing: bool,
 }
 
 type Rgb = (f32, f32, f32);
@@ -132,8 +156,8 @@ struct Ring {
     track: u32,
 }
 
-fn draw_ring(px: &mut [u32], width: u32, scale: f32, ring: &Ring) {
-    let (cx, cy) = (ring.cx * scale, RING_CY * scale);
+fn draw_ring(px: &mut [u32], width: u32, scale: f32, ring: &Ring, cy_base: f32) {
+    let (cx, cy) = (ring.cx * scale, cy_base * scale);
     let radius = 20.0 * scale;
     let half_stroke = 2.0 * scale;
     let extent = radius + half_stroke + 1.0;
@@ -274,11 +298,18 @@ pub fn ring_centers(has_battery: bool) -> Vec<f32> {
 pub fn render(state: &OverlayState, scale: f32) -> (u32, u32, Vec<u32>) {
     let scale = scale.clamp(0.5, 4.0);
     let width = (OVERLAY_W as f32 * scale).round() as u32;
-    let height = (OVERLAY_H as f32 * scale).round() as u32;
+    let height = (overlay_h(state.now_playing) as f32 * scale).round() as u32;
     let mut px = vec![0x1C1C1Eu32; (width * height) as usize];
 
     // Hairline between sliders and stats.
-    let hy = (100.0 * scale).round() as u32;
+    let hy = ((100.0
+        + if state.now_playing {
+            NOW_PLAYING_H as f32
+        } else {
+            0.0
+        })
+        * scale)
+        .round() as u32;
     let hx0 = (BAR_X * scale).round() as u32;
     let hx1 = ((BAR_X + BAR_W) * scale).round() as u32;
     if hy < height {
@@ -352,7 +383,7 @@ pub fn render(state: &OverlayState, scale: f32) -> (u32, u32, Vec<u32>) {
         });
     }
     for ring in &rings {
-        draw_ring(&mut px, width, scale, ring);
+        draw_ring(&mut px, width, scale, ring, ring_cy(state.now_playing));
     }
     (width, height, px)
 }
@@ -371,6 +402,7 @@ mod tests {
             memory_pct: 61,
             battery_pct: Some(84),
             charging: true,
+            now_playing: false,
         }
     }
 
@@ -475,6 +507,23 @@ mod tests {
         // idle 40, kernel 60 (incl idle), user 40: total 100, busy 60.
         assert_eq!(cpu_pct((0, 0, 0), (40, 60, 40)), Some(60));
         assert_eq!(cpu_pct((1, 2, 3), (1, 2, 3)), None);
+    }
+
+    #[test]
+    fn now_playing_row_grows_card_and_shifts_rings() {
+        let mut s = state();
+        s.now_playing = true;
+        assert_eq!(overlay_h(true), 228);
+        assert_eq!(ring_cy(true), 156.0);
+        let (w, h, px) = render(&s, 1.0);
+        assert_eq!((w, h), (300, 228));
+        assert_eq!(at(&px, w, 150, 124), 0x2C2C2E); // hairline shifted
+                                                    // CPU ring top point moves 112 -> 136.
+        let cpu_top = at(&px, w, 63, 136);
+        assert!((cpu_top >> 16) & 0xFF > 150, "{cpu_top:06X}");
+        // Row band itself is plain card background; text pass
+        // draws glyph + title on top.
+        assert_eq!(at(&px, w, 150, 110), 0x1C1C1E);
     }
 
     #[test]
