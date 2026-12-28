@@ -17,7 +17,7 @@ stats = []
 share = []
 
 [profile.release]
-opt-level = "s"
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 panic = "abort"

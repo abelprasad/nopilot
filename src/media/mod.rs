@@ -18,7 +18,6 @@ use bindings::{
     IGlobalSystemMediaTransportControlsSessionManagerStatics_Vtbl,
     IGlobalSystemMediaTransportControlsSessionManager_Vtbl,
     IGlobalSystemMediaTransportControlsSessionMediaProperties_Vtbl,
-    IGlobalSystemMediaTransportControlsSessionPlaybackControls_Vtbl,
     IGlobalSystemMediaTransportControlsSessionPlaybackInfo_Vtbl,
     IGlobalSystemMediaTransportControlsSession_Vtbl, IID_IAsyncInfo,
     IID_IGlobalSystemMediaTransportControlsSessionManagerStatics, IUnknown_Vtbl, IVectorView_Vtbl,
@@ -70,7 +69,7 @@ pub struct Reply {
     pub generation: u64,
     pub snapshot: Snapshot,
     /// Error text for the log only; never contains titles.
-    pub error: Option<String>,
+    pub error: Option<&'static str>,
 }
 
 pub struct MediaWorker {
@@ -117,10 +116,7 @@ fn worker_loop(commands: Receiver<Command>, replies: Sender<Reply>, notify_hwnd:
         match cmd {
             Command::Sample { generation } => {
                 let (snapshot, error) = if init_hr < 0 {
-                    (
-                        Snapshot::default(),
-                        Some(format!("RoInitialize hr=0x{init_hr:08x}")),
-                    )
+                    (Snapshot::default(), Some("RoInitialize failed"))
                 } else {
                     sample(&mut manager)
                 };
@@ -149,7 +145,7 @@ fn worker_loop(commands: Receiver<Command>, replies: Sender<Reply>, notify_hwnd:
 
 /// Read every session, pick per core rules. On any error the
 /// manager is dropped so the next arm rebuilds it.
-fn sample(manager: &mut Option<Com>) -> (Snapshot, Option<String>) {
+fn sample(manager: &mut Option<Com>) -> (Snapshot, Option<&'static str>) {
     if manager.is_none() {
         match request_manager() {
             Ok(m) => *manager = Some(m),
@@ -166,7 +162,7 @@ fn sample(manager: &mut Option<Com>) -> (Snapshot, Option<String>) {
     }
 }
 
-fn read_sessions(mgr: &Com) -> Result<Vec<SessionInfo>, String> {
+fn read_sessions(mgr: &Com) -> Result<Vec<SessionInfo>, &'static str> {
     let sessions = all_sessions(mgr);
     let current_ptr = current_session(mgr).map(|c| c.0);
     let mut out = Vec::with_capacity(sessions.len());
@@ -234,14 +230,14 @@ fn take_hstring(s: HSTRING) -> String {
 
 /// Wait for an IAsyncOperation with a hard cap; cancel on
 /// timeout so a hung player cannot wedge the worker.
-fn await_op(op: &Com, cap_ms: u64) -> Result<Com, String> {
+fn await_op(op: &Com, cap_ms: u64) -> Result<Com, &'static str> {
     let info = op.qi(&IID_IAsyncInfo).ok_or("no IAsyncInfo")?;
     let start = Instant::now();
     loop {
         let mut status = AsyncStatus::Started;
         let hr = unsafe { (info.vtbl::<IAsyncInfo_Vtbl>().Status)(info.0, &mut status) };
         if hr < 0 {
-            return Err(format!("IAsyncInfo.Status hr=0x{hr:08x}"));
+            return Err("IAsyncInfo.Status failed");
         }
         match status {
             AsyncStatus::Completed => break,
@@ -250,7 +246,7 @@ fn await_op(op: &Com, cap_ms: u64) -> Result<Com, String> {
                 unsafe {
                     (info.vtbl::<IAsyncInfo_Vtbl>().ErrorCode)(info.0, &mut code);
                 }
-                return Err(format!("async error hr=0x{code:08x}"));
+                return Err("async error");
             }
             AsyncStatus::Canceled => return Err("async canceled".into()),
             _ => {
@@ -258,7 +254,7 @@ fn await_op(op: &Com, cap_ms: u64) -> Result<Com, String> {
                     unsafe {
                         (info.vtbl::<IAsyncInfo_Vtbl>().Cancel)(info.0);
                     }
-                    return Err(format!("async timeout after {cap_ms}ms"));
+                    return Err("async timeout");
                 }
                 unsafe { Sleep(1) };
             }
@@ -267,12 +263,12 @@ fn await_op(op: &Com, cap_ms: u64) -> Result<Com, String> {
     let mut out = null_mut();
     let hr = unsafe { (op.vtbl::<IAsyncOperation_Vtbl>().GetResults)(op.0, &mut out) };
     if hr < 0 {
-        return Err(format!("GetResults hr=0x{hr:08x}"));
+        return Err("GetResults failed");
     }
     Ok(Com(out))
 }
 
-fn request_manager() -> Result<Com, String> {
+fn request_manager() -> Result<Com, &'static str> {
     unsafe {
         let name =
             hstring("Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager");
@@ -284,7 +280,7 @@ fn request_manager() -> Result<Com, String> {
         );
         WindowsDeleteString(name);
         if hr < 0 || factory.is_null() {
-            return Err(format!("RoGetActivationFactory hr=0x{hr:08x}"));
+            return Err("RoGetActivationFactory failed");
         }
         let factory = Com(factory);
         let mut op = null_mut();
@@ -292,7 +288,7 @@ fn request_manager() -> Result<Com, String> {
             .vtbl::<IGlobalSystemMediaTransportControlsSessionManagerStatics_Vtbl>()
             .RequestAsync)(factory.0, &mut op);
         if hr < 0 || op.is_null() {
-            return Err(format!("RequestAsync hr=0x{hr:08x}"));
+            return Err("RequestAsync failed");
         }
         await_op(&Com(op), 400)
     }
@@ -332,7 +328,7 @@ fn current_session(mgr: &Com) -> Option<Com> {
     }
 }
 
-fn session_info(session: &Com, is_current: bool) -> Result<SessionInfo, String> {
+fn session_info(session: &Com, is_current: bool) -> Result<SessionInfo, &'static str> {
     unsafe {
         let vt = session.vtbl::<IGlobalSystemMediaTransportControlsSession_Vtbl>();
         let mut src: HSTRING = null_mut();
@@ -342,7 +338,7 @@ fn session_info(session: &Com, is_current: bool) -> Result<SessionInfo, String> 
         let mut op = null_mut();
         let hr = (vt.TryGetMediaPropertiesAsync)(session.0, &mut op);
         if hr < 0 || op.is_null() {
-            return Err(format!("TryGetMediaPropertiesAsync hr=0x{hr:08x}"));
+            return Err("TryGetMediaPropertiesAsync failed");
         }
         let props = await_op(&Com(op), 400)?;
         let pvt = props.vtbl::<IGlobalSystemMediaTransportControlsSessionMediaProperties_Vtbl>();
@@ -356,7 +352,7 @@ fn session_info(session: &Com, is_current: bool) -> Result<SessionInfo, String> 
         let mut info_ptr = null_mut();
         let hr = (vt.GetPlaybackInfo)(session.0, &mut info_ptr);
         if hr < 0 || info_ptr.is_null() {
-            return Err(format!("GetPlaybackInfo hr=0x{hr:08x}"));
+            return Err("GetPlaybackInfo failed");
         }
         let info = Com(info_ptr);
         let ivt = info.vtbl::<IGlobalSystemMediaTransportControlsSessionPlaybackInfo_Vtbl>();
@@ -369,16 +365,6 @@ fn session_info(session: &Com, is_current: bool) -> Result<SessionInfo, String> 
             PlaybackStatus::from_raw(status.0),
             is_current,
         );
-        let mut controls_ptr = null_mut();
-        (ivt.Controls)(info.0, &mut controls_ptr);
-        if !controls_ptr.is_null() {
-            let controls = Com(controls_ptr);
-            let cvt =
-                controls.vtbl::<IGlobalSystemMediaTransportControlsSessionPlaybackControls_Vtbl>();
-            (cvt.IsNextEnabled)(controls.0, &mut info_out.next_enabled);
-            (cvt.IsPreviousEnabled)(controls.0, &mut info_out.prev_enabled);
-            (cvt.IsPlayPauseToggleEnabled)(controls.0, &mut info_out.toggle_enabled);
-        }
         Ok(info_out)
     }
 }
