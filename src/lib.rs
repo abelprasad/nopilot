@@ -56,6 +56,11 @@ pub struct Config {
     /// (Euclidean, normalized coordinates). A tap that moves
     /// farther is a slide or a flick, never play/pause.
     pub tap_movement: f32,
+    /// Overlay animations (row fade/slide and ring sweep on
+    /// arm, tap ripple). Paint-time only, bounded timers while
+    /// armed, nothing repaints while idle. On by default; the
+    /// Windows reduced-motion setting overrides it.
+    pub animations: bool,
 }
 
 impl Default for Config {
@@ -67,6 +72,7 @@ impl Default for Config {
             now_playing: true,
             now_playing_tap: true,
             tap_movement: 0.03,
+            animations: true,
         }
     }
 }
@@ -97,6 +103,9 @@ impl Config {
                 "now_playing" => cfg.now_playing = !matches!(value, "off" | "false" | "0" | "no"),
                 "now_playing_tap" => {
                     cfg.now_playing_tap = !matches!(value, "off" | "false" | "0" | "no")
+                }
+                "animations" => {
+                    cfg.animations = !matches!(value, "off" | "false" | "0" | "no")
                 }
                 "tap_movement" => {
                     if let Ok(v) = value.parse::<f32>() {
@@ -1468,6 +1477,8 @@ mod tests {
         assert_eq!(Config::parse("tap_movement = 0.05").tap_movement, 0.05);
         assert_eq!(Config::parse("tap_movement = 9").tap_movement, 0.10);
         assert_eq!(Config::parse("tap_movement = junk").tap_movement, 0.03);
+        assert!(Config::default().animations);
+        assert!(!Config::parse("animations = off").animations);
         assert_eq!(Config::parse(""), Config::default());
     }
 
