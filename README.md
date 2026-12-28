@@ -55,7 +55,8 @@ and offers restart. Design: `docs/UPDATER.md`.
 1. Hold the Copilot key. A small overlay shows brightness and volume.
 2. Slide a finger along the left edge for brightness, right edge for volume.
 3. Quick-tap the center of the pad to play or pause the track
-   in the now-playing row. A slow press does nothing on
+   in the now-playing row. Flick right for the next track,
+   left for the previous one. A slow press does nothing on
    purpose; that dwell is saved for later.
 4. The overlay is simple: an orange brightness slider, a blue
    volume slider, a now-playing row (current track), CPU/Memory/
@@ -103,6 +104,8 @@ sensitivity = 1.0
 now_playing = on
 now_playing_tap = on
 tap_movement = 0.03
+now_playing_flicks = on
+flick_distance = 0.10
 animations = on
 ```
 

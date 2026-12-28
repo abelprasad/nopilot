@@ -51,6 +51,8 @@ impl PlaybackStatus {
 pub enum MediaAction {
     Play,
     Pause,
+    Next,
+    Previous,
 }
 
 impl MediaAction {
@@ -64,10 +66,13 @@ impl MediaAction {
 
     /// Glyph status shown optimistically until a refresh
     /// snapshot confirms or reverts it.
-    pub fn optimistic_status(self) -> PlaybackStatus {
+    pub fn optimistic_status(self) -> Option<PlaybackStatus> {
         match self {
-            Self::Play => PlaybackStatus::Playing,
-            Self::Pause => PlaybackStatus::Paused,
+            Self::Play => Some(PlaybackStatus::Playing),
+            Self::Pause => Some(PlaybackStatus::Paused),
+            // Skips keep the shown status; the title reconciles
+            // on refresh snapshots instead.
+            Self::Next | Self::Previous => None,
         }
     }
 
@@ -75,6 +80,8 @@ impl MediaAction {
         match self {
             Self::Play => "play",
             Self::Pause => "pause",
+            Self::Next => "next",
+            Self::Previous => "previous",
         }
     }
 }
@@ -157,6 +164,11 @@ pub struct Snapshot {
     pub status: Option<PlaybackStatus>,
     pub source_label: String,
     pub session_count: usize,
+    /// Displayed session allows skip next/previous. Browser
+    /// video sessions report false; a flick there is a no-op
+    /// with a dim flash, never a blind command.
+    pub next_enabled: bool,
+    pub prev_enabled: bool,
 }
 
 impl Snapshot {
@@ -170,6 +182,8 @@ impl Snapshot {
                     status: Some(s.status),
                     source_label: source_label(&s.source),
                     session_count: sessions.len(),
+                    next_enabled: s.next_enabled,
+                    prev_enabled: s.prev_enabled,
                 }
             }
             None => Self {
@@ -191,6 +205,24 @@ impl Snapshot {
             return None;
         }
         MediaAction::from_displayed(self.status)
+    }
+
+    /// Flick direction for what the row shows, only when the
+    /// displayed session reports that direction enabled.
+    pub fn flick_action(&self, next: bool) -> Option<MediaAction> {
+        if self.title.is_empty()
+            || !matches!(
+                self.status,
+                Some(PlaybackStatus::Playing) | Some(PlaybackStatus::Paused)
+            )
+        {
+            return None;
+        }
+        match (next, self.next_enabled, self.prev_enabled) {
+            (true, true, _) => Some(MediaAction::Next),
+            (false, _, true) => Some(MediaAction::Previous),
+            _ => None,
+        }
     }
 
     /// Fold a refresh snapshot in after a tap. While an
@@ -345,6 +377,7 @@ mod tests {
             status: Some(PlaybackStatus::Playing),
             source_label: "Spotify".into(),
             session_count: 1,
+            ..Snapshot::default()
         };
         assert_eq!(
             snap.row_text(60),
@@ -364,6 +397,7 @@ mod tests {
             status: Some(PlaybackStatus::Paused),
             source_label: String::new(),
             session_count: 1,
+            ..Snapshot::default()
         };
         let cut = snap.row_text(12);
         assert_eq!(cut.chars().count(), 12);
@@ -407,12 +441,13 @@ mod tests {
         }
         assert_eq!(
             MediaAction::Pause.optimistic_status(),
-            PlaybackStatus::Paused
+            Some(PlaybackStatus::Paused)
         );
         assert_eq!(
             MediaAction::Play.optimistic_status(),
-            PlaybackStatus::Playing
+            Some(PlaybackStatus::Playing)
         );
+        assert_eq!(MediaAction::Next.optimistic_status(), None);
         // Untitled session shows "Nothing playing": no tap action
         // even while it reports Playing.
         let untitled = Snapshot {
@@ -428,6 +463,33 @@ mod tests {
             ..Snapshot::default()
         };
         assert_eq!(titled.tap_action(), Some(MediaAction::Pause));
+    }
+
+    #[test]
+    fn flick_action_needs_enabled_direction() {
+        let mut snap = Snapshot {
+            title: "Song".into(),
+            status: Some(PlaybackStatus::Playing),
+            session_count: 1,
+            next_enabled: true,
+            prev_enabled: false,
+            ..Snapshot::default()
+        };
+        assert_eq!(snap.flick_action(true), Some(MediaAction::Next));
+        assert_eq!(snap.flick_action(false), None);
+        snap.next_enabled = false;
+        snap.prev_enabled = true;
+        assert_eq!(snap.flick_action(true), None);
+        assert_eq!(snap.flick_action(false), Some(MediaAction::Previous));
+        // Nothing displayed: no flick action either way.
+        assert_eq!(Snapshot::default().flick_action(true), None);
+        // Controls flow from the picked session into the row.
+        let mut brave = sess("Brave", "Video", PlaybackStatus::Playing, true);
+        brave.next_enabled = false;
+        brave.prev_enabled = false;
+        let row = Snapshot::from_sessions(&[brave]);
+        assert!(!row.next_enabled && !row.prev_enabled);
+        assert_eq!(row.flick_action(true), None);
     }
 
     #[test]

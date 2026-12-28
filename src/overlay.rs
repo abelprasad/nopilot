@@ -51,6 +51,9 @@ pub const VOL_BAR_Y: f32 = 82.0;
 pub struct MediaFlash {
     pub ok: bool,
     pub progress: f32,
+    /// Flick direction: 1 next, -1 previous, 0 tap. The
+    /// ripple center travels that way as it expands.
+    pub dir: i8,
 }
 
 /// Ease-out cubic: fast start, soft landing. One curve for
@@ -339,7 +342,7 @@ fn draw_flash_ripple(px: &mut [u32], width: u32, scale: f32, flash: MediaFlash) 
     if alpha <= 0.0 {
         return;
     }
-    let cx = 28.0 * scale;
+    let cx = (28.0 + flash.dir as f32 * 10.0 * ease_out_cubic(progress)) * scale;
     let cy = (NOW_PLAYING_BASELINE as f32 - 6.0) * scale;
     let radius = (5.0 + 9.0 * ease_out_cubic(progress)) * scale;
     let half_stroke = 1.0 * scale;
@@ -642,6 +645,7 @@ mod tests {
         s.media_flash = Some(MediaFlash {
             ok: true,
             progress: 0.5,
+            dir: 0,
         });
         let (_, _, rippled) = render(&s, 1.0);
         assert_ne!(plain, rippled, "mid-flash ripple must draw");
@@ -653,6 +657,7 @@ mod tests {
         s.media_flash = Some(MediaFlash {
             ok: true,
             progress: 1.0,
+            dir: 0,
         });
         let (_, _, faded) = render(&s, 1.0);
         assert_eq!(plain, faded);
@@ -661,6 +666,7 @@ mod tests {
         s.media_flash = Some(MediaFlash {
             ok: false,
             progress: 0.5,
+            dir: 1,
         });
         let (_, _, norow) = render(&s, 1.0);
         s.media_flash = None;

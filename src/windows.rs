@@ -2355,6 +2355,8 @@ struct State {
     // Bounded timer clears it; nothing repaints while idle.
     media_flash_until_ms: u64,
     media_flash_ok: bool,
+    /// Flick flash direction: 1 next, -1 previous, 0 tap.
+    media_flash_dir: i8,
     // Animation clocks, paint-time only. Timers run only while
     // armed and animating, then stop; idle repaints nothing.
     armed_at_ms: u64,
@@ -2745,9 +2747,10 @@ fn apply(effect: Effect) {
             match action {
                 Some(action) if st.media.is_some() => {
                     st.media_revert = st.media_snapshot.status;
-                    st.media_pending = Some(action.optimistic_status());
+                    st.media_pending = action.optimistic_status();
                     st.media_snapshot.status = st.media_pending;
                     st.media_flash_ok = true;
+                    st.media_flash_dir = 0;
                     st.media_flash_until_ms = now + 350;
                     trace_line(format!("center-tap {}", action.name()));
                     st.media_tap_seq += 1;
@@ -2764,6 +2767,55 @@ fn apply(effect: Effect) {
                             "center-tap no-op: no displayed session"
                         } else {
                             "center-tap no-op: displayed status not playing or paused"
+                        }
+                        .to_string(),
+                    );
+                }
+            }
+            if !st.overlay.is_null() {
+                unsafe {
+                    SetTimer(st.overlay, 4, 350, null_mut());
+                    InvalidateRect(st.overlay, null(), 1);
+                }
+                ensure_anim_timer();
+            }
+        }
+        Effect::CenterFlick(next) => {
+            // Explicit skip on the displayed session, only
+            // when it reports that direction enabled. No
+            // media-key fallback, no retry. The title
+            // reconciles on refresh snapshots; status does
+            // not change optimistically.
+            let now = unsafe { GetTickCount64() };
+            let action = if st.cfg.now_playing && st.cfg.now_playing_flicks {
+                st.media_snapshot.flick_action(next)
+            } else {
+                None
+            };
+            st.media_flash_dir = if next { 1 } else { -1 };
+            match action {
+                Some(action) if st.media.is_some() => {
+                    // A skip supersedes any pending tap glyph:
+                    // its failure must not revert the tap.
+                    st.media_pending = None;
+                    st.media_revert = None;
+                    st.media_flash_ok = true;
+                    st.media_flash_until_ms = now + 350;
+                    trace_line(format!("center-flick {}", action.name()));
+                    st.media_tap_seq += 1;
+                    let seq = st.media_tap_seq;
+                    if let Some(worker) = &st.media {
+                        worker.transport(st.media_generation, seq, action);
+                    }
+                }
+                _ => {
+                    st.media_flash_ok = false;
+                    st.media_flash_until_ms = now + 350;
+                    trace_line(
+                        if st.media_snapshot.status.is_none() {
+                            "center-flick no-op: no displayed session"
+                        } else {
+                            "center-flick no-op: direction not enabled"
                         }
                         .to_string(),
                     );
@@ -3138,9 +3190,9 @@ fn handle_report(report: &mut [u8], size_hid: usize, count: usize, at_ms: u64) {
         if was_bound && (st.machine.armed || st.probe) && st.machine.slide.is_some() {
             trace_line(format!("lift id={id} slide cleared"));
         }
-        // Lift fires a pending center tap. No position: lift
-        // reports may carry stale or zero X/Y, and movement was
-        // already checked on every tip-down report.
+        // Lift resolves a pending center tap/flick. No
+        // position: lift reports may carry stale or zero X/Y,
+        // so resolution uses the last tip-down report.
         let cfg = st.cfg;
         let effect = st.machine.lift_contact(id, at_ms, None, &cfg);
         if st.machine.armed && usage_value(0x0D, 0x54, report) == Some(0) {
@@ -3148,6 +3200,14 @@ fn handle_report(report: &mut [u8], size_hid: usize, count: usize, at_ms: u64) {
         }
         if effect == Effect::CenterTap && (st.machine.armed || st.probe) {
             trace_line(format!("center-tap lift id={id}"));
+        }
+        if let Effect::CenterFlick(next) = effect {
+            if st.machine.armed || st.probe {
+                trace_line(format!(
+                    "center-flick lift id={id} {}",
+                    if next { "next" } else { "previous" }
+                ));
+            }
         }
         apply(effect);
         return;
@@ -3388,6 +3448,7 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                 nopilot::overlay::MediaFlash {
                     ok: st.media_flash_ok,
                     progress: flash_progress,
+                    dir: st.media_flash_dir,
                 },
             ),
         };
@@ -3643,9 +3704,16 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                 } else {
                     0
                 };
+                // Flick: glyph slides toward the skip
+                // direction and settles back.
+                let glyph_dx = if flash && st.media_flash_ok && animations_on(st) {
+                    (st.media_flash_dir as f32 * (1.0 - flash_progress) * 6.0).round() as i32
+                } else {
+                    0
+                };
                 draw_center(
                     glyph,
-                    28 + row_dx,
+                    28 + row_dx + glyph_dx,
                     baseline + glyph_dy,
                     12,
                     font_icon,
@@ -4144,7 +4212,7 @@ unsafe extern "system" fn main_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
                         }
                         ensure_anim_timer();
                         trace_line(format!(
-                            "center-tap failed: {}",
+                            "media command failed: {}",
                             reply.error.unwrap_or("unknown")
                         ));
                     }
@@ -4213,7 +4281,7 @@ fn load_config() -> Config {
             }
             let _ = std::fs::write(
                 &path,
-                "# NoPilot config\n# arm_key = copilot | caps\narm_key = copilot\nedge_fraction = 0.12\nsensitivity = 1.0\n# now_playing = on | off (row in the overlay)\nnow_playing = on\n# now_playing_tap = on | off (center tap play/pause)\nnow_playing_tap = on\n# tap_movement = 0.03 (max tap travel, fraction of pad width)\ntap_movement = 0.03\n# animations = on | off (overlay motion; Windows reduced-motion wins)\nanimations = on\n",
+                "# NoPilot config\n# arm_key = copilot | caps\narm_key = copilot\nedge_fraction = 0.12\nsensitivity = 1.0\n# now_playing = on | off (row in the overlay)\nnow_playing = on\n# now_playing_tap = on | off (center tap play/pause)\nnow_playing_tap = on\n# tap_movement = 0.03 (max tap travel, fraction of pad width)\ntap_movement = 0.03\n# now_playing_flicks = on | off (center flick next/previous)\nnow_playing_flicks = on\n# flick_distance = 0.10 (min flick travel, fraction of pad width)\nflick_distance = 0.10\n# animations = on | off (overlay motion; Windows reduced-motion wins)\nanimations = on\n",
             );
             Config::default()
         }
@@ -4295,6 +4363,7 @@ pub fn run(probe: bool) -> i32 {
             media_tap_seq: 0,
             media_flash_until_ms: 0,
             media_flash_ok: false,
+            media_flash_dir: 0,
             armed_at_ms: 0,
             reduced_motion: false,
             device: null_mut(),

@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.2.22
+
+- Center flicks: hold Copilot, flick right in the center of
+  the pad for the next track, left for the previous one. A
+  flick has to start in the center, travel about a tenth of
+  the pad width mostly horizontally, and lift in under
+  250 ms. It resolves on lift, never mid-slide, so sliding
+  fast then settling into a slow press skips nothing; that
+  dwell stays saved for later. Slow drags, vertical slides,
+  edge starts, and two fingers never skip.
+- Skips are explicit on the session the row shows, and only
+  when that session reports the direction enabled. Browser
+  video usually disables next/previous, so a flick there is
+  a dim flash and no action. No media-key fallback, no
+  retry. The flash slides toward the skip direction and
+  the title reconciles on refresh.
+- Config: `now_playing_flicks = off` disables flicks,
+  `flick_distance` tunes how far a flick must travel.
+  Still zero dependencies.
+
 ## 0.2.21
 
 - Center tap play/pause: hold Copilot, quick-tap the center
