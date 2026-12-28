@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>NoPilot — Put the Copilot key to work</title>
-<meta name="description" content="Hold the Copilot key. Your touchpad edges become brightness and volume sliders. A tiny native Windows toolbox in Rust, 2.4 MB RAM.">
+<title>NoPilot: Put the Copilot key to work</title>
+<meta name="description" content="Hold the Copilot key. Touchpad edges become brightness and volume sliders, center tap and flicks control music, dwell switches windows. A tiny native Windows toolbox in Rust.">
 <link rel="icon" href="assets/logo.png">
 <style>
   :root{
@@ -98,14 +98,15 @@
   <header class="hero">
     <img class="logo" src="assets/logo.png" alt="NoPilot wrench and screwdriver logo">
     <h1>Put the Copilot key<br><span class="grad">to work.</span></h1>
-    <p class="sub">Hold the Copilot key and your touchpad edges become sliders:
-      left edge brightness, right edge volume. Release, and it is a normal
-      trackpad again. The Copilot app never opens.</p>
+    <p class="sub">Hold the Copilot key and your touchpad becomes a control
+      surface: edges slide brightness and volume, a center tap pauses the
+      music, flicks skip tracks, and a still press opens your windows.
+      Release, and it is a normal trackpad again.</p>
     <div class="cta">
       <a class="btn primary" href="https://github.com/abelprasad/nopilot/releases/latest">Download for Windows</a>
       <a class="btn ghost" href="https://github.com/abelprasad/nopilot">View source</a>
     </div>
-    <p class="fine">Free and open source · Windows 11 · Precision TouchPad · 2.4 MB RAM</p>
+    <p class="fine">Free and open source · Windows 11 · Precision TouchPad · v0.2.26 · about 2.4 MB RAM at idle</p>
 
     <div class="shot">
       <figure>
@@ -116,13 +117,21 @@
         <img src="assets/overlay-volume.png" alt="NoPilot overlay while sliding volume: blue slider, stats rings">
         <figcaption>Right edge: volume, in blue.</figcaption>
       </figure>
+      <figure>
+        <img src="assets/overlay-now-playing.png" alt="NoPilot overlay with now playing row: track title, artist, stats rings">
+        <figcaption>Center tap pauses. Flicks skip.</figcaption>
+      </figure>
+      <figure>
+        <img src="assets/overlay-window-map.png" alt="NoPilot window map: recent windows as tiles, highlighted window title on top">
+        <figcaption>Press still: window map. Lift to switch.</figcaption>
+      </figure>
     </div>
   </header>
 
   <section id="features">
-    <h2>Simple sliders,<br>colorful rings.</h2>
-    <p class="lede">Two thin sliders, stats in rings, WiFi, Bluetooth, and uptime under.
-      Nothing to read twice.</p>
+    <h2>One key,<br>whole pad.</h2>
+    <p class="lede">Edges for sliders, center for music and windows, stats in
+      rings under. Every gesture resolves by speed, so they never collide.</p>
     <div class="grid">
       <div class="card">
         <div class="dot" style="background:linear-gradient(180deg,#ffb938,#ff7a0a)">☀</div>
@@ -137,6 +146,21 @@
         <p>CPU, memory, and battery in colorful rings. WiFi, Bluetooth, and uptime under.
           Sampled only while the overlay is visible. Idle cost is a
           message loop and two hooks.</p>
+      </div>
+      <div class="card">
+        <div class="dot" style="background:linear-gradient(180deg,#6be58a,#30d158)">▶</div>
+        <h3>Music without switching</h3>
+        <p>Now playing sits in the card: title, artist, source when more
+          than one player is open. Tap center to pause or play, flick right
+          or left to skip. It sticks to the app you last controlled, so
+          pausing a video never wakes your music app.</p>
+      </div>
+      <div class="card">
+        <div class="dot" style="background:linear-gradient(180deg,#64c2ff,#0a84ff)">▦</div>
+        <h3>Window map</h3>
+        <p>Press the center still and your recent windows appear as tiles.
+          Slide to highlight, lift to switch, release the key to cancel.
+          Music is the flick, windows are the dwell.</p>
       </div>
       <div class="card">
         <div class="dot" style="background:linear-gradient(180deg,#64c2ff,#0a84ff)">♪</div>
@@ -162,8 +186,10 @@
         <div class="dot" style="background:linear-gradient(180deg,#da8fff,#bf5af2)">⚙</div>
         <h3>Tiny native Rust</h3>
         <p>Zero dependencies, raw Win32, software-rasterized overlay.
-          No Electron, no webview, no runtime. About 2.4 MB RAM and
-          0% CPU at idle on the machine it was built for.</p>
+          No Electron, no webview, no runtime. About 2.4 MB RAM at idle
+          on the machine it was built for, measured in Task Manager.
+          Media state loads only while the key is held and releases on
+          disarm. Animations are paint-time only and stop when static.</p>
       </div>
     </div>
   </section>
@@ -177,8 +203,9 @@
         It copies itself to <code>%LOCALAPPDATA%\NoPilot</code>, adds Start Menu
         and Desktop shortcuts, enables autostart, and lands in the tray.
         No admin, no installer framework.</p></div>
-      <div class="step"><p><b>Hold the Copilot key</b> and slide a finger along
-        the left or right edge of the pad. That is the whole manual.</p></div>
+      <div class="step"><p><b>Hold the Copilot key.</b> Slide an edge for
+        brightness or volume. Tap center for play and pause, flick for
+        next or previous track, press still for the window map.</p></div>
     </div>
     <p class="fine" style="margin-top:18px">The exe is unsigned, so SmartScreen
       may warn on first run: More info, then Run anyway. No Copilot key?
