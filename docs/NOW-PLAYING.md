@@ -4,8 +4,8 @@ Row in the hold-Copilot overlay: play/pause glyph, track
 title, artist, between the sliders and the stats rings. Dim
 "Nothing playing" row when no session exists, so the card
 height never jumps. A quick center tap on the pad plays or
-pauses the displayed session. Flicks (next/previous) are not
-shipped; tap only.
+pauses the displayed session. A fast center flick right or
+left skips next or previous.
 
 ## Center tap
 
@@ -33,6 +33,26 @@ shipped; tap only.
   refresh samples at about 150, 400, and 900 ms reconcile
   it. A failed command reverts the glyph and flashes dim.
   No failure label in the overlay, ever.
+
+## Center flicks
+
+- Armed only, contact starts in the center, net horizontal
+  travel past `flick_distance` (default 0.10 of pad width,
+  about 12 mm), at least twice as horizontal as vertical,
+  lift in under 250 ms. 250-300 ms is dead zone; still down
+  at 300 ms is the dwell lock, same as the tap.
+- Resolves on lift, never on threshold cross. A fast slide
+  that settles into a dwell, a slow drag, a vertical slide,
+  flicking out and back (net travel counts), drift into an
+  edge strip, a second finger, or disarm all skip nothing.
+- Explicit TrySkipNextAsync / TrySkipPreviousAsync on the
+  displayed session, only when its playback controls report
+  that direction enabled (IsNextEnabled /
+  IsPreviousEnabled, read every sample). Browser video
+  sessions report both false: dim flash, no command. No
+  media-key fallback, 1000 ms cap, cancel on timeout, no
+  retry. The flash slides toward the skip direction; the
+  title reconciles on the 150/400/900 ms refresh samples.
 
 ## Route
 
@@ -104,12 +124,15 @@ In `%APPDATA%\nopilot\config.txt`, all on by default:
 - `now_playing_tap = off`: row stays read-only.
 - `tap_movement = 0.03`: max tap travel, fraction of pad
   width, beside `edge_fraction` and `sensitivity`.
+- `now_playing_flicks = off`: tap stays, flicks disabled.
+- `flick_distance = 0.10`: min net flick travel, fraction
+  of pad width.
 - `animations = off`: no overlay motion.
 
 ## Gates
 
 - Exe growth at most 40 KB pass, over 80 KB fail, vs the
-  402,944-byte v0.2.20 release.
+  413,184-byte v0.2.21 release.
 - Retained private working set at most 1.5 MB over baseline
   after disarm, device-measured via self-test.
 - Frame budget: paint average/max in the gesture trace stay
