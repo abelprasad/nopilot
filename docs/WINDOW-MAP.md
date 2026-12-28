@@ -64,12 +64,15 @@ previews are not in this slice; see below.
 ## Switching
 
 One ladder pass, no retry storm, no Alt-tap trick (Win and
-Shift are already held): restore if minimized,
-`SetForegroundWindow`, then `AttachThreadInput` to the
-foreground thread, `BringWindowToTop`, try again, detach.
-Verified against `GetForegroundWindow`. Failure is a dim
-flash and a static trace line; no error text in the
-overlay, ever.
+Shift are already held): async restore if minimized,
+`SetForegroundWindow` (on the modal popup when one is up),
+then `AttachThreadInput` to the foreground thread, an
+async raise, try again, detach. The attach step is skipped
+when either window is hung, so escaping a frozen app
+cannot freeze NoPilot with it. Verified against
+`GetForegroundWindow`. Failure is a dim flash and a static
+trace line; no error text in the overlay, ever. A failed
+switch may still have restored a minimized window.
 
 ## Privacy
 
@@ -77,7 +80,7 @@ Window titles are private data. They live in memory only
 while the map is open, capped at 200 chars, freed on
 close/cancel/disarm, and never written to logs, the
 gesture trace, self-test output, or fixtures. Trace and
-self-test report tile counts and title lengths only. On
+self-test report tile counts and title/app lengths only. On
 screen, titles are visible only while the key is held,
 same exposure as alt-tab.
 

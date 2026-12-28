@@ -32,6 +32,9 @@ const GCLP_HICONSM: i32 = -34;
 const SMTO_ABORTIFHUNG: u32 = 0x0002;
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
 const SW_RESTORE: i32 = 9;
+const GA_ROOTOWNER: u32 = 3;
+// SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+const SWP_RAISE_ASYNC: u32 = 0x0001 | 0x0002 | 0x0010 | 0x4000;
 
 #[link(name = "user32")]
 extern "system" {
@@ -51,8 +54,11 @@ extern "system" {
     fn GetWindowThreadProcessId(h: HWND, pid: *mut u32) -> u32;
     fn GetForegroundWindow() -> HWND;
     fn SetForegroundWindow(h: HWND) -> BOOL;
-    fn BringWindowToTop(h: HWND) -> BOOL;
-    fn ShowWindow(h: HWND, cmd: i32) -> BOOL;
+    fn ShowWindowAsync(h: HWND, cmd: i32) -> BOOL;
+    fn IsHungAppWindow(h: HWND) -> BOOL;
+    fn GetAncestor(h: HWND, flags: u32) -> HWND;
+    fn GetLastActivePopup(h: HWND) -> HWND;
+    fn SetWindowPos(h: HWND, after: HWND, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> BOOL;
     fn AttachThreadInput(attach: u32, attach_to: u32, attach_it: BOOL) -> BOOL;
     fn SendMessageTimeoutW(
         h: HWND,
@@ -263,12 +269,42 @@ pub fn enumerate(max: usize) -> (Vec<Tile>, usize) {
     unsafe {
         EnumWindows(Some(enum_proc), &mut ctx as *mut EnumCtx as isize);
     }
-    let foreground = unsafe { GetForegroundWindow() } as usize;
+    let foreground = unsafe { GetForegroundWindow() };
+    // An owned dialog in front belongs to its root owner
+    // tile; the dialog itself is filtered out of the list.
+    let root = if foreground.is_null() {
+        foreground
+    } else {
+        unsafe { GetAncestor(foreground, GA_ROOTOWNER) }
+    };
     let current = ctx
         .tiles
         .iter()
-        .position(|tile| tile.hwnd == foreground)
-        .unwrap_or(ctx.tiles.len());
+        .position(|tile| tile.hwnd == foreground as usize || tile.hwnd == root as usize)
+        .unwrap_or_else(|| {
+            // Desktop/shell focused: no current window, any
+            // lift switches. Any other unlisted foreground
+            // (dialog with no listed owner, tile cap): the
+            // core makes an unmoved lift a no-op instead.
+            let mut class_buf = [0u16; 64];
+            let class_len = if foreground.is_null() {
+                0
+            } else {
+                unsafe { GetClassNameW(foreground, class_buf.as_mut_ptr(), class_buf.len() as i32) }
+            };
+            let class = if class_len > 0 {
+                from_wide(&class_buf)
+            } else {
+                String::new()
+            };
+            if foreground.is_null()
+                || matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd")
+            {
+                ctx.tiles.len()
+            } else {
+                ctx.tiles.len() + 1
+            }
+        });
     (ctx.tiles, current)
 }
 
@@ -295,39 +331,56 @@ pub fn switch_to(hwnd: usize) -> bool {
         if target.is_null() || IsWindow(target) == 0 {
             return false;
         }
-        if GetForegroundWindow() == target {
+        // A modal dialog is the real focus target; its owner
+        // is disabled while the dialog is up.
+        let popup = GetLastActivePopup(target);
+        let focus = if !popup.is_null() && popup != target && IsWindowVisible(popup) != 0 {
+            popup
+        } else {
+            target
+        };
+        if GetForegroundWindow() == focus {
             return true;
         }
         if IsIconic(target) != 0 {
-            ShowWindow(target, SW_RESTORE);
+            // Async: a hung minimized app must not freeze
+            // the tray, hooks, and overlay with it.
+            ShowWindowAsync(target, SW_RESTORE);
         }
-        SetForegroundWindow(target);
-        if GetForegroundWindow() == target {
+        SetForegroundWindow(focus);
+        if GetForegroundWindow() == focus {
             return true;
         }
         let foreground = GetForegroundWindow();
-        let mut pid: u32 = 0;
-        let foreground_thread = if foreground.is_null() {
-            0
-        } else {
-            GetWindowThreadProcessId(foreground, &mut pid)
-        };
-        let our_thread = GetCurrentThreadId();
-        let attached = foreground_thread != 0
-            && foreground_thread != our_thread
-            && AttachThreadInput(our_thread, foreground_thread, 1) != 0;
-        BringWindowToTop(target);
-        SetForegroundWindow(target);
-        if attached {
-            AttachThreadInput(our_thread, foreground_thread, 0);
-        }
-        if GetForegroundWindow() == target {
-            return true;
+        // Never attach our input queue to a hung thread:
+        // escaping a frozen app is the whole point, and the
+        // hooks live on this thread.
+        let hung = IsHungAppWindow(target) != 0
+            || (!foreground.is_null() && IsHungAppWindow(foreground) != 0);
+        if !hung {
+            let mut pid: u32 = 0;
+            let foreground_thread = if foreground.is_null() {
+                0
+            } else {
+                GetWindowThreadProcessId(foreground, &mut pid)
+            };
+            let our_thread = GetCurrentThreadId();
+            let attached = foreground_thread != 0
+                && foreground_thread != our_thread
+                && AttachThreadInput(our_thread, foreground_thread, 1) != 0;
+            SetWindowPos(target, null_mut(), 0, 0, 0, 0, SWP_RAISE_ASYNC);
+            SetForegroundWindow(focus);
+            if attached {
+                AttachThreadInput(our_thread, foreground_thread, 0);
+            }
+            if GetForegroundWindow() == focus {
+                return true;
+            }
         }
         // One short verify wait: foreground changes can land
         // a beat after the call returns.
         Sleep(30);
-        GetForegroundWindow() == target
+        GetForegroundWindow() == focus
     }
 }
 

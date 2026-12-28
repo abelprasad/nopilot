@@ -338,6 +338,10 @@ pub struct MapGesture {
     anchor_idx: usize,
     pub highlight: usize,
     last_ms: u64,
+    /// Tick enumeration finished (shell clock). A lift
+    /// queued during enumeration, or too soon after to have
+    /// seen the tiles, never switches.
+    opened_ms: u64,
 }
 
 impl MapGesture {
@@ -573,7 +577,7 @@ impl Machine {
                 self.media_locked = true;
                 return Effect::WindowMapClosed;
             }
-            return self.map_lift_effect(&map, pos);
+            return self.map_lift_effect(&map, pos, at_ms);
         }
         let Some(tap) = self.tap.take() else {
             return Effect::None;
@@ -632,8 +636,13 @@ impl Machine {
     /// Lift resolution for an open map: switch only when the
     /// highlight moved off the current window and enumeration
     /// actually landed. Everything else closes quietly.
-    fn map_lift_effect(&self, map: &MapGesture, pos: Option<(f32, f32)>) -> Effect {
+    fn map_lift_effect(&self, map: &MapGesture, pos: Option<(f32, f32)>, at_ms: u64) -> Effect {
         if !self.armed || map.count == 0 {
+            return Effect::WindowMapClosed;
+        }
+        // Lift queued while enumeration ran, or before the
+        // tiles could be seen: never switch unseen.
+        if map.opened_ms > 0 && (at_ms == 0 || at_ms < map.opened_ms + 150) {
             return Effect::WindowMapClosed;
         }
         let highlight = match pos {
@@ -645,7 +654,7 @@ impl Machine {
             ),
             None => map.highlight,
         };
-        if highlight == map.current {
+        if highlight == map.current || (map.current > map.count && highlight == map.anchor_idx) {
             Effect::WindowMapClosed
         } else {
             Effect::WindowMapSwitch(highlight)
@@ -686,8 +695,11 @@ impl Machine {
         self.tap = None;
         self.map = Some(MapGesture {
             contact_id: tap.contact_id,
-            anchor_x: tap.start_x,
-            anchor_y: tap.start_y,
+            // Anchor where the finger dwelled, not where it
+            // landed: drift inside tap_movement must not
+            // preselect a tile.
+            anchor_x: tap.last_x,
+            anchor_y: tap.last_y,
             last_x: tap.last_x,
             last_y: tap.last_y,
             count: 0,
@@ -695,17 +707,21 @@ impl Machine {
             anchor_idx: 0,
             highlight: 0,
             last_ms: tap.start_ms,
+            opened_ms: 0,
         });
         Effect::WindowMapOpen
     }
 
     /// Shell enumeration landed: freeze `count` tiles with the
-    /// foreground window at `current`. Highlight recomputes
+    /// foreground window at `current` (== count: desktop
+    /// focused, any lift switches; > count: foreground not
+    /// listed, unmoved lift is a no-op). Highlight recomputes
     /// from wherever the finger slid during enumeration.
-    pub fn map_opened(&mut self, count: usize, current: usize) {
+    pub fn map_opened(&mut self, count: usize, current: usize, opened_ms: u64) {
         if let Some(map) = &mut self.map {
             map.count = count;
             map.current = current;
+            map.opened_ms = opened_ms;
             map.anchor_idx = if current < count { current } else { 0 };
             let (x, y) = (map.last_x, map.last_y);
             map.track(x, y);
@@ -741,7 +757,7 @@ impl Machine {
             if let Some(map) = self.map {
                 if map.contact_id == c.id {
                     self.map = None;
-                    return self.map_lift_effect(&map, Some((c.x, c.y)));
+                    return self.map_lift_effect(&map, Some((c.x, c.y)), c.at_ms);
                 }
             }
             if let Some(tap) = self.tap {
@@ -768,17 +784,27 @@ impl Machine {
                 // contacts down never mean media.
                 self.prune_tap_locks(c.at_ms);
                 if self.is_blocked(c.id) {
+                    // Still down and reporting: refresh the
+                    // lock so it cannot expire under a held
+                    // finger and resurrect as a fresh tap.
+                    // A missed lift still recovers: no reports
+                    // means prune drops the lock after 1 s.
+                    if c.at_ms > 0 {
+                        self.block_tap(c.id, c.at_ms);
+                    }
                     return Effect::None;
                 }
                 if let Some(map) = self.map {
-                    if c.at_ms > 0
-                        && map.last_ms > 0
-                        && c.at_ms.saturating_sub(map.last_ms) >= 1000
-                        && edge_at(c.x, cfg).is_some()
+                    let gap = c.at_ms.saturating_sub(map.last_ms);
+                    let jump = ((c.x - map.last_x).powi(2) + (c.y - map.last_y).powi(2)).sqrt();
+                    if c.at_ms > 0 && map.last_ms > 0 && (gap >= 1000 || (gap >= 50 && jump > 0.20))
                     {
-                        // Map finger lifted long ago and the
-                        // report was missed: this edge contact
-                        // is a regrab, sliders must not deaden.
+                        // Map finger lifted and the report was
+                        // missed: this contact is a regrab
+                        // (long silence, or a teleport no slide
+                        // report sequence makes). Cancel the
+                        // map and treat it as fresh: edge
+                        // grabs its slider, center pends anew.
                         self.map = None;
                     } else if c.id == map.contact_id {
                         // Slide highlights, relative from the
@@ -1687,6 +1713,7 @@ mod tests {
             Effect::WindowMapOpen
         );
         assert!(m.tap.is_none(), "dwell must cancel the tap");
+        m.contact(tap_at(1, 0.5, 0.35, true, 1350), (0.5, 0.5), &cfg);
         assert_eq!(
             m.contact(tap_at(1, 0.5, 0.2, true, 1400), (0.5, 0.5), &cfg),
             Effect::None
@@ -2162,7 +2189,7 @@ mod tests {
             m.contact(tap_at(1, 0.5, 0.5, true, 1300), (0.5, 0.5), cfg),
             Effect::WindowMapOpen
         );
-        m.map_opened(count, current);
+        m.map_opened(count, current, 1300);
     }
 
     #[test]
@@ -2177,6 +2204,7 @@ mod tests {
             m.contact(tap_at(1, 0.64, 0.5, true, 1400), (0.5, 0.5), &cfg),
             Effect::WindowMapHighlight(1)
         );
+        m.contact(tap_at(1, 0.71, 0.6, true, 1450), (0.5, 0.5), &cfg);
         assert_eq!(
             m.contact(tap_at(1, 0.78, 0.7, true, 1500), (0.5, 0.5), &cfg),
             Effect::WindowMapHighlight(6)
@@ -2243,9 +2271,10 @@ mod tests {
         // never a skip, even lifting inside flick time of
         // the slide itself.
         open_map(&mut m, &cfg, 8, 0);
+        m.contact(tap_at(1, 0.64, 0.5, true, 1350), (0.5, 0.5), &cfg);
         m.contact(tap_at(1, 0.78, 0.5, true, 1400), (0.5, 0.5), &cfg);
         assert_eq!(
-            m.lift_contact(1, 1450, None, &cfg),
+            m.lift_contact(1, 1500, None, &cfg),
             Effect::WindowMapSwitch(2)
         );
     }
@@ -2320,10 +2349,11 @@ mod tests {
         open_map(&mut m, &cfg, 8, 0);
         // Slide into the right edge strip: highlight clamps
         // to the last column, no volume change.
-        assert_eq!(
-            m.contact(tap_at(1, 0.97, 0.5, true, 1400), (0.5, 0.5), &cfg),
-            Effect::WindowMapHighlight(3)
-        );
+        m.contact(tap_at(1, 0.64, 0.5, true, 1350), (0.5, 0.5), &cfg);
+        m.contact(tap_at(1, 0.78, 0.5, true, 1400), (0.5, 0.5), &cfg);
+        m.contact(tap_at(1, 0.90, 0.5, true, 1450), (0.5, 0.5), &cfg);
+        m.contact(tap_at(1, 0.97, 0.5, true, 1500), (0.5, 0.5), &cfg);
+        assert_eq!(m.map.map(|g| g.highlight), Some(3));
         assert!(m.slide.is_none());
         // Edge-start contact never dwells into the map.
         let mut m = Machine::default();
@@ -2379,9 +2409,15 @@ mod tests {
         open_map(&mut m, &cfg, 4, 4);
         assert_eq!(m.map.map(|g| g.highlight), Some(0));
         assert_eq!(
-            m.lift_contact(1, 1400, None, &cfg),
+            m.lift_contact(1, 1500, None, &cfg),
             Effect::WindowMapSwitch(0)
         );
+        // Foreground window not listed (owned dialog, tile
+        // cap): unmoved lift is a no-op, slide+lift switches.
+        let mut m = Machine::default();
+        m.arm();
+        open_map(&mut m, &cfg, 4, 5);
+        assert_eq!(m.lift_contact(1, 1500, None, &cfg), Effect::WindowMapClosed);
     }
 
     #[test]
@@ -2398,5 +2434,71 @@ mod tests {
         assert!(cfg.window_map);
         assert_eq!(cfg.window_map_dwell_ms, 300);
         assert_eq!(cfg.window_map_tiles, 8);
+    }
+
+    #[test]
+    fn window_map_review_regressions() {
+        let cfg = Config::default();
+        // Missed lift, same ID regrab on the edge 600 ms
+        // later: teleport recovery, slider grabs, no switch.
+        let mut m = Machine::default();
+        m.arm();
+        open_map(&mut m, &cfg, 8, 0);
+        assert_eq!(
+            m.contact(tap_at(1, 0.95, 0.5, true, 1900), (0.5, 0.5), &cfg),
+            Effect::SetLevel(Edge::Volume, 0.5)
+        );
+        assert!(m.map.is_none());
+        m.lift();
+        // Missed lift, center regrab far from the anchor:
+        // fresh pend, quick lift taps, never switches.
+        let mut m = Machine::default();
+        m.arm();
+        open_map(&mut m, &cfg, 8, 0);
+        m.contact(tap_at(1, 0.78, 0.5, true, 1900), (0.5, 0.5), &cfg);
+        assert!(m.map.is_none() && m.tap.is_some());
+        assert_eq!(m.lift_contact(1, 2000, None, &cfg), Effect::CenterTap);
+        // Lift queued during enumeration / before tiles can
+        // be seen never switches, even slid to another tile.
+        let mut m = Machine::default();
+        m.arm();
+        open_map(&mut m, &cfg, 8, 0);
+        m.contact(tap_at(1, 0.64, 0.5, true, 1350), (0.5, 0.5), &cfg);
+        assert_eq!(m.lift_contact(1, 1400, None, &cfg), Effect::WindowMapClosed);
+        // Wandered contact held past the old lock expiry
+        // stays locked while it keeps reporting: no late
+        // map open, no tap on lift.
+        let mut m = Machine::default();
+        m.arm();
+        m.contact(tap_at(1, 0.5, 0.5, true, 1000), (0.5, 0.5), &cfg);
+        m.contact(tap_at(1, 0.56, 0.5, true, 1100), (0.5, 0.5), &cfg);
+        for at in [1300, 1800, 2300, 2800] {
+            assert_eq!(
+                m.contact(tap_at(1, 0.56, 0.5, true, at), (0.5, 0.5), &cfg),
+                Effect::None
+            );
+            assert!(m.map.is_none() && m.tap.is_none());
+        }
+        assert_eq!(m.lift_contact(1, 2900, None, &cfg), Effect::None);
+        // Drift inside tap_movement before the dwell does
+        // not preselect a tile: anchor is the dwell point.
+        let wide = Config {
+            tap_movement: 0.10,
+            ..Config::default()
+        };
+        let mut m = Machine::default();
+        m.arm();
+        m.contact(tap_at(1, 0.43, 0.5, true, 1000), (0.5, 0.5), &wide);
+        m.contact(tap_at(1, 0.50, 0.5, true, 1150), (0.5, 0.5), &wide);
+        assert_eq!(
+            m.contact(tap_at(1, 0.50, 0.5, true, 1300), (0.5, 0.5), &wide),
+            Effect::WindowMapOpen
+        );
+        m.map_opened(8, 0, 1300);
+        assert_eq!(m.map.map(|g| g.highlight), Some(0));
+        assert_eq!(
+            m.lift_contact(1, 1500, None, &wide),
+            Effect::WindowMapClosed
+        );
     }
 }

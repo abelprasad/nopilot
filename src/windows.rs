@@ -2619,7 +2619,8 @@ fn open_window_map() {
         tiles.len(),
         current
     ));
-    st.machine.map_opened(tiles.len(), current);
+    let opened_ms = unsafe { GetTickCount64() } as u32 as u64;
+    st.machine.map_opened(tiles.len(), current, opened_ms);
     st.map_tiles = tiles;
     st.map_open_at_ms = unsafe { GetTickCount64() };
     resize_overlay();
@@ -3536,6 +3537,12 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
         let effect = st.machine.dwell_check(now32, &cfg);
         if effect == Effect::WindowMapOpen {
             trace_line("window-map dwell timer".to_string());
+        } else {
+            // Spent: the contact wandered or the clock is
+            // off. Mark this pend handled so sync does not
+            // re-arm at the minimum interval forever; the
+            // contact path can still open on a later report.
+            st.dwell_timer_for = st.machine.pending_center();
         }
         apply(effect);
         sync_window_map();
@@ -3974,8 +3981,11 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                 let (tx, ty, tw, _th) = nopilot::overlay::tile_rect(i, st.cfg.now_playing);
                 let (tx, ty, tw) = (tx as i32, ty as i32, tw as i32);
                 let cx = tx + tw / 2;
-                if !tile.icon.is_null() {
-                    DrawIconEx(
+                // Borrowed icons can die with their owner
+                // while the map is open; a failed draw falls
+                // back to the initial letter, never blank.
+                let drew_icon = !tile.icon.is_null()
+                    && DrawIconEx(
                         mem,
                         scale(cx - 10),
                         scale(ty + 5),
@@ -3985,8 +3995,8 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                         0,
                         null_mut(),
                         3, // DI_NORMAL
-                    );
-                } else {
+                    ) != 0;
+                if !drew_icon {
                     // No icon: app/title initial, never blank.
                     let initial = tile
                         .app
