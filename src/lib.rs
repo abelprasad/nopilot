@@ -48,6 +48,14 @@ pub struct Config {
     /// the media worker never spawns and the card keeps its
     /// original height.
     pub now_playing: bool,
+    /// Center tap play/pause while armed. On by default; off
+    /// keeps the row read-only. `now_playing = off` disables
+    /// the tap too, whatever this says.
+    pub now_playing_tap: bool,
+    /// Largest center-tap travel, as a fraction of pad width
+    /// (Euclidean, normalized coordinates). A tap that moves
+    /// farther is a slide or a flick, never play/pause.
+    pub tap_movement: f32,
 }
 
 impl Default for Config {
@@ -57,6 +65,8 @@ impl Default for Config {
             sensitivity: 1.0,
             arm_copilot: true,
             now_playing: true,
+            now_playing_tap: true,
+            tap_movement: 0.03,
         }
     }
 }
@@ -85,6 +95,14 @@ impl Config {
                 }
                 "arm_key" => cfg.arm_copilot = value != "caps",
                 "now_playing" => cfg.now_playing = !matches!(value, "off" | "false" | "0" | "no"),
+                "now_playing_tap" => {
+                    cfg.now_playing_tap = !matches!(value, "off" | "false" | "0" | "no")
+                }
+                "tap_movement" => {
+                    if let Ok(v) = value.parse::<f32>() {
+                        cfg.tap_movement = v.clamp(0.005, 0.10);
+                    }
+                }
                 _ => {}
             }
         }
@@ -206,12 +224,49 @@ impl Slide {
     }
 }
 
+/// A center tap must lift strictly under this long. 200-300 ms
+/// is a dead zone on purpose: too slow for music, too fast to
+/// mean anything else.
+pub const TAP_MAX_MS: u64 = 200;
+/// A center contact still down at this point is a dwell, not a
+/// tap. The dwell is reserved for Window map (place, slide,
+/// lift on a tile), so it cancels the tap and locks media out
+/// for the rest of that contact.
+pub const TAP_DWELL_MS: u64 = 300;
+
+/// One pending center tap. Bound to the contact that started in
+/// the center zone; edge contacts never become taps and center
+/// contacts never become sliders, so the two systems cannot
+/// fight over one finger.
+#[derive(Debug, Clone, Copy)]
+pub struct CenterTap {
+    pub contact_id: u32,
+    start_x: f32,
+    start_y: f32,
+    start_ms: u64,
+}
+
+impl CenterTap {
+    fn moved_too_far(&self, x: f32, y: f32, cfg: &Config) -> bool {
+        let dx = x - self.start_x;
+        let dy = y - self.start_y;
+        (dx * dx + dy * dy).sqrt() > cfg.tap_movement
+    }
+}
+
 /// Arm/disarm state machine. Nothing fires while disarmed, ever:
 /// contacts are ignored unless the arm key is held.
 #[derive(Debug, Default)]
 pub struct Machine {
     pub armed: bool,
     pub slide: Option<Slide>,
+    pub tap: Option<CenterTap>,
+    /// Contacts locked out of media (and sliders) until they
+    /// lift: a cancelled tap's finger, plus any second finger
+    /// that touched while it was down. Two contacts never mean
+    /// media, and a cancelled contact drifting into an edge
+    /// must not turn into a slider mid-touch.
+    tap_blocked: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -223,6 +278,10 @@ pub enum Effect {
     Disarmed,
     /// Set this edge to this level (0.0..=1.0).
     SetLevel(Edge, f32),
+    /// Center tap lifted clean: play or pause the displayed
+    /// session. The shell picks the explicit direction from the
+    /// status it is showing; this is never a blind toggle.
+    CenterTap,
 }
 
 impl Machine {
@@ -231,6 +290,8 @@ impl Machine {
             return Effect::None;
         }
         self.armed = true;
+        self.tap = None;
+        self.tap_blocked.clear();
         Effect::Armed
     }
 
@@ -240,6 +301,10 @@ impl Machine {
         }
         self.armed = false;
         self.slide = None;
+        // A tap still down at disarm is cancelled, never fired
+        // late when the finger lifts after the key is released.
+        self.tap = None;
+        self.tap_blocked.clear();
         Effect::Disarmed
     }
 
@@ -250,6 +315,90 @@ impl Machine {
     /// with a full-pad delta (the clutch restart jump).
     pub fn lift(&mut self) {
         self.slide = None;
+        self.tap = None;
+        self.tap_blocked.clear();
+    }
+
+    /// The shell saw a second contact in the same report (HID
+    /// contact count above one) while a tap was pending or a
+    /// center contact was down. Cancel the tap and lock both
+    /// contacts out until they lift. Edge slides are untouched:
+    /// two fingers never mean media, but slider continuity is
+    /// the older, device-proven behavior and stays as it was.
+    pub fn note_multi_contact(&mut self, id: u32, x: f32, cfg: &Config) {
+        if !self.armed || self.slide.is_some() {
+            return;
+        }
+        if let Some(tap) = self.tap.take() {
+            self.block_tap(tap.contact_id);
+            self.block_tap(id);
+        } else if edge_at(x, cfg).is_none() {
+            self.block_tap(id);
+        }
+    }
+
+    fn block_tap(&mut self, id: u32) {
+        if !self.tap_blocked.contains(&id) {
+            self.tap_blocked.push(id);
+        }
+    }
+
+    /// Finger lifted, shell knows which contact and when, but
+    /// the lift report may carry no position. Fires the tap
+    /// only for the exact contact that started it, inside the
+    /// time and movement limits. A lift for any other ID is a
+    /// contact-ID change mid-tap: cancel, never fire. The slide
+    /// clears unconditionally, matching the single-contact
+    /// parser the shell has always used.
+    pub fn lift_contact(
+        &mut self,
+        id: u32,
+        at_ms: u64,
+        pos: Option<(f32, f32)>,
+        cfg: &Config,
+    ) -> Effect {
+        self.slide = None;
+        self.tap_blocked.retain(|&blocked| blocked != id);
+        let Some(tap) = self.tap.take() else {
+            return Effect::None;
+        };
+        if tap.contact_id != id {
+            self.block_tap(tap.contact_id);
+            return Effect::None;
+        }
+        if self.tap_accepted(&tap, at_ms, pos, cfg) {
+            Effect::CenterTap
+        } else {
+            Effect::None
+        }
+    }
+
+    fn tap_accepted(
+        &self,
+        tap: &CenterTap,
+        at_ms: u64,
+        pos: Option<(f32, f32)>,
+        cfg: &Config,
+    ) -> bool {
+        if !self.armed || !cfg.now_playing || !cfg.now_playing_tap {
+            return false;
+        }
+        // Unknown or backwards clock fails closed: a tap with no
+        // trustworthy duration is not a tap.
+        if tap.start_ms == 0 || at_ms == 0 || at_ms < tap.start_ms {
+            return false;
+        }
+        if at_ms - tap.start_ms >= TAP_MAX_MS {
+            return false;
+        }
+        if let Some((x, y)) = pos {
+            // Drifting into an edge strip before lift cancels,
+            // even if the total travel stayed small.
+            if edge_at(x, cfg).is_some() || tap.moved_too_far(x, y, cfg) {
+                return false;
+            }
+        }
+        true
     }
 
     /// Feed one contact. `levels` are the current (brightness, volume).
@@ -262,9 +411,20 @@ impl Machine {
             // slots report tip=0 in every multi-contact report;
             // letting those clear the slide (or letting a stale
             // slot's position drive it) is how continuity broke on
-            // real hardware while unit tests stayed green.
+            // real hardware while unit tests stayed green. The
+            // same rule binds the tap: only its own contact's
+            // lift can fire it, an empty slot never can.
             if self.slide.map(|s| s.contact_id) == Some(c.id) {
                 self.slide = None;
+            }
+            self.tap_blocked.retain(|&blocked| blocked != c.id);
+            if let Some(tap) = self.tap {
+                if tap.contact_id == c.id {
+                    self.tap = None;
+                    if self.tap_accepted(&tap, c.at_ms, Some((c.x, c.y)), cfg) {
+                        return Effect::CenterTap;
+                    }
+                }
             }
             return Effect::None;
         }
@@ -273,14 +433,71 @@ impl Machine {
             Edge::Volume => levels.1,
         };
         match self.slide {
-            None => match edge_at(c.x, cfg) {
-                Some(edge) => {
-                    let level = level_of(edge);
-                    self.slide = Some(Slide::new(edge, c, level));
-                    Effect::SetLevel(edge, level)
+            None => {
+                // No slide alive: this contact is a tap candidate,
+                // a slider grab, or locked out. A locked-out
+                // contact (cancelled tap, second finger) starts
+                // nothing until it lifts, and any new contact
+                // while one is locked out joins the lockout:
+                // two contacts down never mean media or a slider
+                // grab the first finger did not intend.
+                if self.tap_blocked.contains(&c.id) {
+                    return Effect::None;
                 }
-                None => Effect::None,
-            },
+                if !self.tap_blocked.is_empty() {
+                    self.block_tap(c.id);
+                    return Effect::None;
+                }
+                if let Some(tap) = self.tap {
+                    if c.id != tap.contact_id {
+                        // Second finger, or the contact ID changed
+                        // mid-tap. Cancel and lock both out.
+                        self.tap = None;
+                        self.block_tap(tap.contact_id);
+                        self.block_tap(c.id);
+                        return Effect::None;
+                    }
+                    // Same contact, still down. Drift into an
+                    // edge strip, travel past the tap threshold,
+                    // a dwell (Window map's reservation), or an
+                    // untrustworthy clock each cancel the tap
+                    // and lock the contact out until lift, so it
+                    // cannot become a slider or restart as a tap.
+                    if edge_at(c.x, cfg).is_some()
+                        || c.at_ms == 0
+                        || c.at_ms < tap.start_ms
+                        || c.at_ms - tap.start_ms >= TAP_DWELL_MS
+                        || tap.moved_too_far(c.x, c.y, cfg)
+                    {
+                        self.tap = None;
+                        self.block_tap(c.id);
+                    }
+                    return Effect::None;
+                }
+                match edge_at(c.x, cfg) {
+                    Some(edge) => {
+                        // Edge contacts never become taps.
+                        let level = level_of(edge);
+                        self.slide = Some(Slide::new(edge, c, level));
+                        Effect::SetLevel(edge, level)
+                    }
+                    None => {
+                        // Center contacts never become sliders.
+                        // They pend as a tap when media is on and
+                        // the clock is real; otherwise the center
+                        // stays ignored, exactly as before.
+                        if cfg.now_playing && cfg.now_playing_tap && c.at_ms > 0 {
+                            self.tap = Some(CenterTap {
+                                contact_id: c.id,
+                                start_x: c.x,
+                                start_y: c.y,
+                                start_ms: c.at_ms,
+                            });
+                        }
+                        Effect::None
+                    }
+                }
+            }
             Some(mut slide) => {
                 // New contact ID while a slide is alive: the finger
                 // lifted and regrabbed (possibly with the lift
@@ -298,7 +515,12 @@ impl Machine {
                             Effect::SetLevel(edge, level)
                         }
                         None => {
+                            // Center contact arriving while a slide
+                            // was alive is a regrab or a second
+                            // finger, never a clean tap start.
+                            // Lock it out until it lifts.
                             self.slide = None;
+                            self.block_tap(c.id);
                             Effect::None
                         }
                     };
@@ -406,6 +628,16 @@ mod tests {
         Config {
             sensitivity: 1.0 / FULL_PAD_TRAVEL,
             ..Config::default()
+        }
+    }
+
+    fn tap_at(id: u32, x: f32, y: f32, tip: bool, at_ms: u64) -> Contact {
+        Contact {
+            id,
+            x,
+            y,
+            tip,
+            at_ms,
         }
     }
 
@@ -968,6 +1200,259 @@ mod tests {
     }
 
     #[test]
+    fn center_tap_accepts_quick_still_lift() {
+        let cfg = Config::default();
+        let mut m = Machine::default();
+        m.arm();
+        // Center contact down, tiny drift, lift at 120 ms: tap.
+        assert_eq!(
+            m.contact(tap_at(1, 0.5, 0.5, true, 1000), (0.5, 0.5), &cfg),
+            Effect::None
+        );
+        assert!(m.tap.is_some());
+        assert_eq!(
+            m.contact(tap_at(1, 0.51, 0.5, true, 1060), (0.5, 0.5), &cfg),
+            Effect::None
+        );
+        assert_eq!(
+            m.contact(tap_at(1, 0.51, 0.5, false, 1120), (0.5, 0.5), &cfg),
+            Effect::CenterTap
+        );
+        assert!(m.tap.is_none());
+        // Shell path: lift report with no position, same result.
+        m.contact(tap_at(2, 0.5, 0.5, true, 2000), (0.5, 0.5), &cfg);
+        assert_eq!(m.lift_contact(2, 2150, None, &cfg), Effect::CenterTap);
+        // Boundary: 199 ms still a tap.
+        m.contact(tap_at(3, 0.5, 0.5, true, 3000), (0.5, 0.5), &cfg);
+        assert_eq!(m.lift_contact(3, 3199, None, &cfg), Effect::CenterTap);
+    }
+
+    #[test]
+    fn center_tap_dead_zone_and_dwell_reject() {
+        let cfg = Config::default();
+        // 200 ms exactly is already too slow; 250 ms is the dead
+        // zone between tap and dwell. Neither fires.
+        for lift_ms in [1200, 1250, 1299] {
+            let mut m = Machine::default();
+            m.arm();
+            m.contact(tap_at(1, 0.5, 0.5, true, 1000), (0.5, 0.5), &cfg);
+            assert_eq!(
+                m.lift_contact(1, lift_ms, None, &cfg),
+                Effect::None,
+                "lift at {lift_ms} must not tap"
+            );
+        }
+        // Still down at 300 ms: dwell cancels (Window map
+        // reservation) and locks the contact out; sliding after
+        // the dwell does nothing, lift fires nothing.
+        let mut m = Machine::default();
+        m.arm();
+        m.contact(tap_at(1, 0.5, 0.5, true, 1000), (0.5, 0.5), &cfg);
+        m.contact(tap_at(1, 0.5, 0.5, true, 1300), (0.5, 0.5), &cfg);
+        assert!(m.tap.is_none(), "dwell must cancel the tap");
+        assert_eq!(
+            m.contact(tap_at(1, 0.5, 0.2, true, 1400), (0.5, 0.5), &cfg),
+            Effect::None
+        );
+        assert_eq!(m.lift_contact(1, 1450, None, &cfg), Effect::None);
+        // Next clean tap still works after the dwell lifts.
+        m.contact(tap_at(1, 0.5, 0.5, true, 2000), (0.5, 0.5), &cfg);
+        assert_eq!(m.lift_contact(1, 2100, None, &cfg), Effect::CenterTap);
+    }
+
+    #[test]
+    fn center_tap_movement_rejects_and_threshold_is_config() {
+        let cfg = Config::default(); // tap_movement 0.03
+        let mut m = Machine::default();
+        m.arm();
+        m.contact(tap_at(1, 0.5, 0.5, true, 1000), (0.5, 0.5), &cfg);
+        // Travel 0.04 of pad width: a slide/flick, not a tap.
+        m.contact(tap_at(1, 0.54, 0.5, true, 1050), (0.5, 0.5), &cfg);
+        assert!(m.tap.is_none());
+        // Drifting back to the start does not revive it.
+        m.contact(tap_at(1, 0.5, 0.5, true, 1080), (0.5, 0.5), &cfg);
+        assert_eq!(m.lift_contact(1, 1100, None, &cfg), Effect::None);
+        // Movement only seen at lift (final position) also rejects.
+        m.contact(tap_at(1, 0.5, 0.5, true, 2000), (0.5, 0.5), &cfg);
+        assert_eq!(
+            m.lift_contact(1, 2100, Some((0.5, 0.56)), &cfg),
+            Effect::None
+        );
+        // A wider configured threshold accepts the same travel.
+        let wide = Config {
+            tap_movement: 0.05,
+            ..Config::default()
+        };
+        let mut m = Machine::default();
+        m.arm();
+        m.contact(tap_at(1, 0.5, 0.5, true, 1000), (0.5, 0.5), &wide);
+        m.contact(tap_at(1, 0.54, 0.5, true, 1050), (0.5, 0.5), &wide);
+        assert_eq!(m.lift_contact(1, 1100, None, &wide), Effect::CenterTap);
+    }
+
+    #[test]
+    fn edge_never_taps_and_center_never_slides() {
+        let cfg = Config::default();
+        let mut m = Machine::default();
+        m.arm();
+        // Quick edge touch: a slider grab, never a tap, and its
+        // quick lift fires no media.
+        assert_eq!(
+            m.contact(tap_at(1, 0.05, 0.5, true, 1000), (0.5, 0.5), &cfg),
+            Effect::SetLevel(Edge::Brightness, 0.5)
+        );
+        assert!(m.tap.is_none());
+        assert_eq!(m.lift_contact(1, 1100, None, &cfg), Effect::None);
+        // Center contact sliding vertically: no level ever moves.
+        m.contact(tap_at(2, 0.5, 0.8, true, 2000), (0.5, 0.5), &cfg);
+        for (y, at) in [(0.6, 2050), (0.4, 2100), (0.2, 2150)] {
+            assert_eq!(
+                m.contact(tap_at(2, 0.5, y, true, at), (0.5, 0.5), &cfg),
+                Effect::None
+            );
+            assert!(m.slide.is_none(), "center must never become a slider");
+        }
+        assert_eq!(m.lift_contact(2, 2200, None, &cfg), Effect::None);
+    }
+
+    #[test]
+    fn center_drift_into_edge_cancels_without_slider() {
+        let cfg = Config::default();
+        let mut m = Machine::default();
+        m.arm();
+        // Start just inside the center, drift into the left strip
+        // within the movement budget: edge drift alone cancels.
+        m.contact(tap_at(1, 0.14, 0.5, true, 1000), (0.5, 0.5), &cfg);
+        assert!(m.tap.is_some());
+        m.contact(tap_at(1, 0.11, 0.5, true, 1050), (0.5, 0.5), &cfg);
+        assert!(m.tap.is_none(), "drift into edge must cancel");
+        // Sliding along the edge now must not grab brightness:
+        // the contact started in the center.
+        assert_eq!(
+            m.contact(tap_at(1, 0.05, 0.2, true, 1100), (0.5, 0.5), &cfg),
+            Effect::None
+        );
+        assert!(m.slide.is_none());
+        assert_eq!(m.lift_contact(1, 1150, None, &cfg), Effect::None);
+        // After lift, a fresh edge grab works as always.
+        assert_eq!(
+            m.contact(tap_at(1, 0.05, 0.5, true, 2000), (0.5, 0.5), &cfg),
+            Effect::SetLevel(Edge::Brightness, 0.5)
+        );
+    }
+
+    #[test]
+    fn second_finger_cancels_tap_and_locks_both_out() {
+        let cfg = Config::default();
+        let mut m = Machine::default();
+        m.arm();
+        m.contact(tap_at(1, 0.5, 0.5, true, 1000), (0.5, 0.5), &cfg);
+        // Second finger lands in the center: tap cancelled.
+        assert_eq!(
+            m.contact(tap_at(2, 0.6, 0.5, true, 1050), (0.5, 0.5), &cfg),
+            Effect::None
+        );
+        assert!(m.tap.is_none());
+        // First finger lifts quick: still no media.
+        assert_eq!(
+            m.contact(tap_at(1, 0.5, 0.5, false, 1100), (0.5, 0.5), &cfg),
+            Effect::None
+        );
+        // Second finger still down cannot become a tap either.
+        m.contact(tap_at(2, 0.6, 0.5, true, 1150), (0.5, 0.5), &cfg);
+        assert!(m.tap.is_none());
+        assert_eq!(
+            m.contact(tap_at(2, 0.6, 0.5, false, 1200), (0.5, 0.5), &cfg),
+            Effect::None
+        );
+        // Both lifted: the next clean single tap fires.
+        m.contact(tap_at(3, 0.5, 0.5, true, 2000), (0.5, 0.5), &cfg);
+        assert_eq!(m.lift_contact(3, 2100, None, &cfg), Effect::CenterTap);
+        // Second finger on an edge during a tap grabs no slider.
+        m.contact(tap_at(4, 0.5, 0.5, true, 3000), (0.5, 0.5), &cfg);
+        assert_eq!(
+            m.contact(tap_at(5, 0.95, 0.5, true, 3050), (0.5, 0.5), &cfg),
+            Effect::None
+        );
+        assert!(m.slide.is_none(), "second finger must not grab volume");
+        assert_eq!(m.lift_contact(4, 3100, None, &cfg), Effect::None);
+        assert_eq!(m.lift_contact(5, 3150, None, &cfg), Effect::None);
+    }
+
+    #[test]
+    fn disarm_and_id_change_cancel_tap() {
+        let cfg = Config::default();
+        let mut m = Machine::default();
+        // Disarmed center contact never pends.
+        m.contact(tap_at(1, 0.5, 0.5, true, 1000), (0.5, 0.5), &cfg);
+        assert!(m.tap.is_none());
+        m.arm();
+        m.contact(tap_at(1, 0.5, 0.5, true, 1000), (0.5, 0.5), &cfg);
+        assert!(m.tap.is_some());
+        // Disarm mid-tap: lift after release fires nothing.
+        assert_eq!(m.disarm(), Effect::Disarmed);
+        assert_eq!(m.lift_contact(1, 1100, None, &cfg), Effect::None);
+        // Contact-ID change at lift: cancel, never fire.
+        m.arm();
+        m.contact(tap_at(2, 0.5, 0.5, true, 2000), (0.5, 0.5), &cfg);
+        assert_eq!(m.lift_contact(9, 2100, None, &cfg), Effect::None);
+        assert!(m.tap.is_none());
+        // The original finger lifting after that still fires
+        // nothing; a fresh tap after both lifts works.
+        assert_eq!(m.lift_contact(2, 2150, None, &cfg), Effect::None);
+        m.contact(tap_at(3, 0.5, 0.5, true, 3000), (0.5, 0.5), &cfg);
+        assert_eq!(m.lift_contact(3, 3100, None, &cfg), Effect::CenterTap);
+    }
+
+    #[test]
+    fn multi_contact_report_cancels_tap() {
+        // Shell path: HID contact count above one in a report.
+        let cfg = Config::default();
+        let mut m = Machine::default();
+        m.arm();
+        m.contact(tap_at(1, 0.5, 0.5, true, 1000), (0.5, 0.5), &cfg);
+        m.note_multi_contact(1, 0.5, &cfg);
+        assert!(m.tap.is_none());
+        assert_eq!(m.lift_contact(1, 1100, None, &cfg), Effect::None);
+        // Edge slide with a second finger down keeps sliding:
+        // multi-contact only locks media out.
+        assert_eq!(
+            m.contact(tap_at(2, 0.95, 0.5, true, 2000), (0.5, 0.5), &cfg),
+            Effect::SetLevel(Edge::Volume, 0.5)
+        );
+        m.note_multi_contact(2, 0.95, &cfg);
+        match m.contact(tap_at(2, 0.95, 0.4, true, 2100), (0.5, 0.5), &cfg) {
+            Effect::SetLevel(Edge::Volume, v) => assert!(v > 0.5),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tap_config_toggles() {
+        for cfg in [
+            Config {
+                now_playing_tap: false,
+                ..Config::default()
+            },
+            Config {
+                now_playing: false,
+                ..Config::default()
+            },
+        ] {
+            let mut m = Machine::default();
+            m.arm();
+            m.contact(tap_at(1, 0.5, 0.5, true, 1000), (0.5, 0.5), &cfg);
+            assert!(m.tap.is_none(), "tap must not pend when disabled");
+            assert_eq!(m.lift_contact(1, 1100, None, &cfg), Effect::None);
+            // Sliders are untouched by either toggle.
+            assert_eq!(
+                m.contact(tap_at(1, 0.95, 0.5, true, 2000), (0.5, 0.5), &cfg),
+                Effect::SetLevel(Edge::Volume, 0.5)
+            );
+        }
+    }
+
+    #[test]
     fn config_parse_and_clamp() {
         let c = Config::parse(
             "edge_fraction = 0.9\nsensitivity = 1.5\narm_key = \"caps\"\n# note\njunk",
@@ -978,6 +1463,11 @@ mod tests {
         assert!(c.now_playing);
         assert!(!Config::parse("now_playing = off").now_playing);
         assert!(Config::parse("now_playing = on").now_playing);
+        assert!(Config::default().now_playing_tap);
+        assert!(!Config::parse("now_playing_tap = off").now_playing_tap);
+        assert_eq!(Config::parse("tap_movement = 0.05").tap_movement, 0.05);
+        assert_eq!(Config::parse("tap_movement = 9").tap_movement, 0.10);
+        assert_eq!(Config::parse("tap_movement = junk").tap_movement, 0.03);
         assert_eq!(Config::parse(""), Config::default());
     }
 
