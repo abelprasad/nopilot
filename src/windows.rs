@@ -3979,7 +3979,11 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                     lines.title,
                     44 + row_dx,
                     280,
-                    title_y,
+                    if lines.detail.is_empty() && lines.source.is_none() {
+                        mid_y
+                    } else {
+                        title_y
+                    },
                     0x0,
                     font_name,
                     if failed { TEXT_DIM } else { row_title },
@@ -3988,7 +3992,15 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                 // exists, so a browser hijack explains itself.
                 // It holds still while the row slides in.
                 let detail_right = if let Some(source) = lines.source {
-                    draw(source, 208, 280, detail_y, 0x2, font_caption, TEXT2);
+                    draw(
+                        source,
+                        208,
+                        280,
+                        detail_y,
+                        0x2,
+                        font_caption,
+                        if failed { TEXT_DIM } else { row_detail },
+                    );
                     198
                 } else {
                     280
