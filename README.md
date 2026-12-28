@@ -55,8 +55,9 @@ and offers restart. Design: `docs/UPDATER.md`.
 1. Hold the Copilot key. A small overlay shows brightness and volume.
 2. Slide a finger along the left edge for brightness, right edge for volume.
 3. The overlay is simple: an orange brightness slider, a blue
-   volume slider, CPU/Memory/Battery percent rings, and WiFi,
-   Bluetooth, and uptime under.
+   volume slider, a now-playing row (current track, read-only),
+   CPU/Memory/Battery percent rings, and WiFi, Bluetooth, and
+   uptime under.
    Control is relative: the level moves by how far your finger travels,
    so grabbing mid-edge never jumps.
 4. Release. Cursor returns to where it was, clicks work again.
@@ -97,6 +98,7 @@ level and logs details to
 arm_key = copilot
 edge_fraction = 0.12
 sensitivity = 1.0
+now_playing = on
 ```
 
 Sliders are relative: finger position on the pad means nothing, only
