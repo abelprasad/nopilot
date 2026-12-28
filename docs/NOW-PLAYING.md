@@ -12,8 +12,8 @@ left skips next or previous.
 - Armed only. The contact must start in the center zone,
   lift in under 200 ms, and stay within `tap_movement`
   (default 0.03 of pad width). 200-300 ms is a dead zone.
-  Still down at 300 ms is a dwell, reserved for Window map:
-  it cancels the tap and locks that contact out of media
+  Still down at 300 ms is a dwell: Window map opens (see
+  WINDOW-MAP.md) and that contact is locked out of media
   until lift.
 - Edge contacts never tap, center contacts never slide, two
   contacts never mean media. A second finger, a contact-ID

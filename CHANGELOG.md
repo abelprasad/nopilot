@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.2.24
+
+- Window map: hold Copilot, press the center of the pad and
+  keep the finger still for a beat, and the overlay shows
+  up to eight recent windows as tiles. Slide to highlight
+  one, lift to switch to it. The current window is marked
+  and starts highlighted, so dwell+lift with no slide does
+  nothing. Releasing Copilot first cancels; letting go is
+  always the safe exit.
+- Music keeps the quick gestures: tap under 200 ms still
+  plays/pauses, flick under 250 ms still skips, and the
+  dwell only claims a finger that stayed still, so a slow
+  flick attempt never becomes a window switch. Edge
+  sliders are untouched, two fingers cancel, and a second
+  finger on an edge still grabs its slider at once.
+- Tiles are the windows alt-tab would show, most recent
+  first, minimized included and dimmed, frozen while the
+  map is open so nothing moves under your finger. Icon,
+  title, and app name per tile; live previews are a later
+  slice. Titles live in memory only while the key is held
+  and never reach logs or the self-test report.
+- Config: `window_map = off` restores the old dwell,
+  `window_map_dwell_ms` tunes the press, `window_map_tiles`
+  caps the grid. Still zero dependencies.
+
 ## 0.2.23
 
 - Fix: pausing YouTube no longer hands the row to Spotify.

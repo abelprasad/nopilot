@@ -1,6 +1,6 @@
 //! Render overlay shape-pass states to a PPM for visual proof.
 //! Text is drawn by GDI on Windows; the mock script adds it.
-use nopilot::overlay::{render, OverlayState};
+use nopilot::overlay::{render, MapView, OverlayState};
 use nopilot::Edge;
 
 fn main() {
@@ -16,6 +16,7 @@ fn main() {
             now_playing: false,
             arm_progress: 1.0,
             media_flash: None,
+            map: None,
             charging: true,
         },
         OverlayState {
@@ -29,6 +30,7 @@ fn main() {
             now_playing: false,
             arm_progress: 1.0,
             media_flash: None,
+            map: None,
             charging: false,
         },
         OverlayState {
@@ -42,13 +44,35 @@ fn main() {
             now_playing: false,
             arm_progress: 1.0,
             media_flash: None,
+            map: None,
             charging: false,
+        },
+        OverlayState {
+            brightness: 0.64,
+            volume: 0.38,
+            active: None,
+            muted: false,
+            cpu_pct: Some(23),
+            memory_pct: 61,
+            battery_pct: Some(84),
+            now_playing: true,
+            arm_progress: 1.0,
+            media_flash: None,
+            map: Some(MapView {
+                count: 8,
+                highlight: 2,
+                current: 0,
+                minimized_mask: 0b0010_0000,
+                progress: 1.0,
+            }),
+            charging: true,
         },
     ];
     let scale = 2.0;
-    let (w, h, _) = render(&states[0], scale);
+    let (w, _, _) = render(&states[0], scale);
     let gap = 24u32;
-    let total_h = h * 3 + gap * 2;
+    let total_h: u32 =
+        states.iter().map(|s| render(s, scale).1).sum::<u32>() + gap * (states.len() as u32 - 1);
     let mut out = format!("P6\n{w} {total_h}\n255\n").into_bytes();
     for (i, s) in states.iter().enumerate() {
         let (_, _, px) = render(s, scale);
@@ -59,7 +83,7 @@ fn main() {
                 (v & 0xFF) as u8,
             ]);
         }
-        if i < 2 {
+        if i + 1 < states.len() {
             for _ in 0..w * gap {
                 out.extend_from_slice(&[40, 40, 40]);
             }

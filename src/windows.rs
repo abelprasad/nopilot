@@ -282,6 +282,17 @@ extern "system" {
     fn SetProcessDpiAwarenessContext(value: *mut c_void) -> BOOL;
     fn ClipCursor(rect: *const RECT) -> BOOL;
     fn DrawTextW(hdc: *mut c_void, text: *const u16, n: i32, rect: *mut RECT, format: u32) -> i32;
+    fn DrawIconEx(
+        hdc: *mut c_void,
+        x: i32,
+        y: i32,
+        icon: *mut c_void,
+        cx: i32,
+        cy: i32,
+        step: u32,
+        brush: *mut c_void,
+        flags: u32,
+    ) -> BOOL;
     fn SetCursorPos(x: i32, y: i32) -> BOOL;
     fn GetSystemMetrics(i: i32) -> i32;
     fn InvalidateRect(h: HWND, r: *const RECT, erase: BOOL) -> BOOL;
@@ -2171,6 +2182,7 @@ pub fn selftest() -> i32 {
         );
     }
     out += &crate::media::selftest_lines();
+    out += &crate::winmap::selftest_lines();
     out += "--- gesture trace ---\n";
     out += &gesture_trace_report();
     out += if all_ok {
@@ -2361,6 +2373,14 @@ struct State {
     // armed and animating, then stop; idle repaints nothing.
     armed_at_ms: u64,
     reduced_motion: bool,
+    // Window map tiles, frozen at dwell-open, freed on
+    // close/cancel/disarm. Empty means the normal card.
+    map_tiles: Vec<crate::winmap::Tile>,
+    map_open_at_ms: u64,
+    // Dwell timer armed for this pending center contact
+    // (id, start tick); a still finger sends no reports, so
+    // the dwell needs a timer, not just contacts.
+    dwell_timer_for: Option<(u32, u64)>,
     x_range: (i32, i32),
     y_range: (i32, i32),
     kb_hook: HHOOK,
@@ -2450,7 +2470,9 @@ fn resize_overlay() {
     let dpi = unsafe { GetDpiForWindow(st.overlay) };
     let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
     let w = (300.0 * scale).round() as i32;
-    let h = (nopilot::overlay::overlay_h(st.cfg.now_playing) as f32 * scale).round() as i32;
+    let h = (nopilot::overlay::overlay_h(st.cfg.now_playing, !st.map_tiles.is_empty()) as f32
+        * scale)
+        .round() as i32;
     unsafe {
         // SWP_NOZORDER | SWP_NOACTIVATE
         SetWindowPos(
@@ -2551,7 +2573,9 @@ fn animations_on(st: &State) -> bool {
 fn animating(st: &State, now_ms: u64) -> bool {
     st.machine.armed
         && animations_on(st)
-        && (now_ms < st.armed_at_ms + 300 || now_ms < st.media_flash_until_ms)
+        && (now_ms < st.armed_at_ms + 300
+            || now_ms < st.media_flash_until_ms
+            || (!st.map_tiles.is_empty() && now_ms < st.map_open_at_ms + 200))
 }
 
 /// Keep the 16 ms frame timer alive while animating. It
@@ -2575,6 +2599,91 @@ fn lerp_colorref(a: u32, b: u32, t: f32) -> u32 {
     out
 }
 
+/// Dwell reached: enumerate once, freeze tiles, grow card.
+/// Fewer than two windows (or any failure) is fail-closed:
+/// normal card, contact locked out, no error surface.
+fn open_window_map() {
+    let st = state();
+    let (tiles, current) = crate::winmap::enumerate(st.cfg.window_map_tiles);
+    if tiles.len() < 2 {
+        let mut tiles = tiles;
+        crate::winmap::free_tiles(&mut tiles);
+        let now32 = unsafe { GetTickCount64() } as u32 as u64;
+        st.machine.map_failed(now32);
+        trace_line("window-map open failed: fewer than two windows".to_string());
+        return;
+    }
+    let title_lens: Vec<usize> = tiles.iter().map(|t| t.title.chars().count()).collect();
+    trace_line(format!(
+        "window-map open tiles={} current={} title_lens={title_lens:?}",
+        tiles.len(),
+        current
+    ));
+    let opened_ms = unsafe { GetTickCount64() } as u32 as u64;
+    st.machine.map_opened(tiles.len(), current, opened_ms);
+    st.map_tiles = tiles;
+    st.map_open_at_ms = unsafe { GetTickCount64() };
+    resize_overlay();
+    if !st.overlay.is_null() {
+        unsafe { InvalidateRect(st.overlay, null(), 1) };
+    }
+    ensure_anim_timer();
+}
+
+/// Drop tiles/icons and shrink back to the normal card.
+/// Safe to call when already closed.
+fn close_window_map() {
+    let st = state();
+    if st.map_tiles.is_empty() {
+        return;
+    }
+    crate::winmap::free_tiles(&mut st.map_tiles);
+    st.map_open_at_ms = 0;
+    resize_overlay();
+    if !st.overlay.is_null() {
+        unsafe { InvalidateRect(st.overlay, null(), 1) };
+    }
+}
+
+/// Cancel paths inside the core (second finger, multi-contact,
+/// slider grab) close the gesture without an effect the shell
+/// can key on; sync the UI to the core after every report.
+fn sync_window_map() {
+    let st = state();
+    if st.machine.map.is_none() && !st.map_tiles.is_empty() {
+        trace_line("window-map cancelled".to_string());
+        close_window_map();
+    }
+}
+
+/// Arm the dwell timer for a pending center contact, disarm
+/// it when the contact resolves. Contact ticks are message
+/// time (32-bit tick); the timer math stays in that domain.
+fn sync_dwell_timer() {
+    let st = state();
+    let pending = if st.machine.armed && st.cfg.window_map {
+        st.machine.pending_center()
+    } else {
+        None
+    };
+    if pending == st.dwell_timer_for {
+        return;
+    }
+    st.dwell_timer_for = pending;
+    if st.overlay.is_null() {
+        return;
+    }
+    unsafe {
+        KillTimer(st.overlay, 5);
+        if let Some((_, start_ms)) = pending {
+            let now32 = GetTickCount64() as u32 as u64;
+            let elapsed = now32.saturating_sub(start_ms);
+            let remaining = st.cfg.window_map_dwell_ms.saturating_sub(elapsed);
+            SetTimer(st.overlay, 5, remaining.max(10) as u32, null_mut());
+        }
+    }
+}
+
 fn apply(effect: Effect) {
     let st = state();
     match effect {
@@ -2593,6 +2702,12 @@ fn apply(effect: Effect) {
             }
             st.fade_step = 0;
             st.active_edge = None;
+            crate::winmap::free_tiles(&mut st.map_tiles);
+            st.map_open_at_ms = 0;
+            st.dwell_timer_for = None;
+            if !st.overlay.is_null() {
+                KillTimer(st.overlay, 5);
+            }
             st.media_pending = None;
             st.media_revert = None;
             st.media_flash_until_ms = 0;
@@ -2671,6 +2786,14 @@ fn apply(effect: Effect) {
             ));
             if !st.overlay.is_null() {
                 KillTimer(st.overlay, 3);
+                KillTimer(st.overlay, 5);
+            }
+            st.dwell_timer_for = None;
+            if !st.map_tiles.is_empty() {
+                trace_line("window-map cancelled: disarm".to_string());
+                crate::winmap::free_tiles(&mut st.map_tiles);
+                st.map_open_at_ms = 0;
+                resize_overlay();
             }
             st.frame_pending = false;
             st.media_pending = None;
@@ -2828,6 +2951,44 @@ fn apply(effect: Effect) {
                 }
                 ensure_anim_timer();
             }
+        }
+        Effect::WindowMapOpen => {
+            open_window_map();
+        }
+        Effect::WindowMapHighlight(_) => {
+            request_frame();
+        }
+        Effect::WindowMapSwitch(index) => {
+            // Frozen list: switch target is the tile the
+            // finger lifted on, whatever changed since open.
+            let target = st.map_tiles.get(index).map(|tile| tile.hwnd);
+            close_window_map();
+            let ok = target.map(crate::winmap::switch_to).unwrap_or(false);
+            trace_line(
+                if ok {
+                    "window-map switch ok"
+                } else {
+                    "window-map switch failed"
+                }
+                .to_string(),
+            );
+            if !ok {
+                // Dim flash, no error text in the overlay.
+                st.media_flash_ok = false;
+                st.media_flash_dir = 0;
+                st.media_flash_until_ms = unsafe { GetTickCount64() } + 350;
+                if !st.overlay.is_null() {
+                    unsafe {
+                        SetTimer(st.overlay, 4, 350, null_mut());
+                        InvalidateRect(st.overlay, null(), 1);
+                    }
+                    ensure_anim_timer();
+                }
+            }
+        }
+        Effect::WindowMapClosed => {
+            trace_line("window-map closed".to_string());
+            close_window_map();
         }
     }
 }
@@ -3209,7 +3370,14 @@ fn handle_report(report: &mut [u8], size_hid: usize, count: usize, at_ms: u64) {
                 ));
             }
         }
+        if matches!(effect, Effect::WindowMapSwitch(_) | Effect::WindowMapClosed)
+            && (st.machine.armed || st.probe)
+        {
+            trace_line(format!("window-map lift id={id}"));
+        }
         apply(effect);
+        sync_window_map();
+        sync_dwell_timer();
         return;
     }
     if let (Some(xr), Some(yr)) = (x_raw, y_raw) {
@@ -3255,6 +3423,7 @@ fn handle_report(report: &mut [u8], size_hid: usize, count: usize, at_ms: u64) {
         // slide) so slider reports pay nothing extra.
         if st.machine.armed
             && (st.machine.tap.is_some()
+                || st.machine.map.is_some()
                 || st.machine.media_locked()
                 || (st.machine.slide.is_none() && nopilot::edge_at(contact.x, &st.cfg).is_none()))
         {
@@ -3263,7 +3432,7 @@ fn handle_report(report: &mut [u8], size_hid: usize, count: usize, at_ms: u64) {
                     let cfg = st.cfg;
                     st.machine
                         .note_multi_contact(id, contact.x, contact.at_ms, &cfg);
-                    trace_line(format!("multi-contact count={count} tap cancelled"));
+                    trace_line(format!("multi-contact count={count} center cancelled"));
                 } else if count == 0 {
                     st.machine.note_all_contacts_up();
                 }
@@ -3290,7 +3459,10 @@ fn handle_report(report: &mut [u8], size_hid: usize, count: usize, at_ms: u64) {
             // Slide trace at most every 50ms: formatting a line per
             // contact allocates at finger speed. Grab/switch/lift
             // always trace.
-            if kind != "slide" || contact.at_ms.saturating_sub(st.last_trace_slide_ms) >= 50 {
+            let map_slide = st.machine.map.is_some();
+            if (kind != "slide" && !map_slide)
+                || contact.at_ms.saturating_sub(st.last_trace_slide_ms) >= 50
+            {
                 st.last_trace_slide_ms = contact.at_ms;
                 trace_line(format!(
                     "{kind} id={id} tip={tip:?} x={:.3} y={:.3} edge={edge:?} delta={delta:+.3} level={level:?} reanchors={}",
@@ -3301,6 +3473,8 @@ fn handle_report(report: &mut [u8], size_hid: usize, count: usize, at_ms: u64) {
             }
         }
         apply(effect);
+        sync_window_map();
+        sync_dwell_timer();
     }
 }
 
@@ -3350,6 +3524,29 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
         } else {
             KillTimer(h, 3);
         }
+        return 0;
+    }
+    if m == WM_TIMER && w == 5 {
+        // Dwell timer: a still center finger sends no reports,
+        // so this is what opens Window map at the threshold.
+        KillTimer(h, 5);
+        let st = state();
+        st.dwell_timer_for = None;
+        let cfg = st.cfg;
+        let now32 = GetTickCount64() as u32 as u64;
+        let effect = st.machine.dwell_check(now32, &cfg);
+        if effect == Effect::WindowMapOpen {
+            trace_line("window-map dwell timer".to_string());
+        } else {
+            // Spent: the contact wandered or the clock is
+            // off. Mark this pend handled so sync does not
+            // re-arm at the minimum interval forever; the
+            // contact path can still open on a later report.
+            st.dwell_timer_for = st.machine.pending_center();
+        }
+        apply(effect);
+        sync_window_map();
+        sync_dwell_timer();
         return 0;
     }
     if m == WM_TIMER && w == 4 {
@@ -3451,6 +3648,30 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
                     dir: st.media_flash_dir,
                 },
             ),
+            map: (!st.map_tiles.is_empty()).then(|| {
+                let gesture = st.machine.map;
+                nopilot::overlay::MapView {
+                    count: st.map_tiles.len(),
+                    highlight: gesture.map(|g| g.highlight).unwrap_or(0),
+                    current: gesture.map(|g| g.current).unwrap_or(usize::MAX),
+                    minimized_mask: st
+                        .map_tiles
+                        .iter()
+                        .enumerate()
+                        .fold(0u8, |mask, (i, tile)| {
+                            if tile.minimized {
+                                mask | (1 << i)
+                            } else {
+                                mask
+                            }
+                        }),
+                    progress: if animations_on(st) {
+                        nopilot::overlay::anim_progress(st.map_open_at_ms, now_ms, 200)
+                    } else {
+                        1.0
+                    },
+                }
+            }),
         };
         let (pw, ph, pixels) = nopilot::overlay::render(&ostate, scale_f);
 
@@ -3751,109 +3972,160 @@ unsafe extern "system" fn overlay_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
             }
         }
 
-        // Ring values + captions. Centers shared with rasterizer.
-        let centers = nopilot::overlay::ring_centers(st.stats.battery_pct.is_some());
-        let cpu_text = nopilot::overlay::ring_value_text(st.stats.cpu_pct);
-        let mut ring_labels: Vec<(String, String, u32, u32)> = vec![
-            (cpu_text, "CPU".into(), TEXT1, TEXT2),
-            (
-                nopilot::overlay::ring_value_text(Some(st.stats.ram_pct)),
-                "Memory".into(),
-                TEXT1,
-                TEXT2,
-            ),
-        ];
-        if let Some(batt) = st.stats.battery_pct {
-            let low = batt <= 20 && !st.stats.plugged;
-            ring_labels.push((
-                nopilot::overlay::ring_value_text(Some(batt as u32)),
-                if st.stats.charging {
-                    "Charging".into()
-                } else if st.stats.plugged {
-                    "Plugged".into()
+        // Window map tiles: icon, truncated title, app name.
+        // Rings and bottom row hide while the map is open so
+        // the card stays compact; sliders/row never move.
+        if !st.map_tiles.is_empty() {
+            let highlight = st.machine.map.map(|g| g.highlight).unwrap_or(0);
+            for (i, tile) in st.map_tiles.iter().enumerate() {
+                let (tx, ty, tw, _th) = nopilot::overlay::tile_rect(i, st.cfg.now_playing);
+                let (tx, ty, tw) = (tx as i32, ty as i32, tw as i32);
+                let cx = tx + tw / 2;
+                // Borrowed icons can die with their owner
+                // while the map is open; a failed draw falls
+                // back to the initial letter, never blank.
+                let drew_icon = !tile.icon.is_null()
+                    && DrawIconEx(
+                        mem,
+                        scale(cx - 10),
+                        scale(ty + 5),
+                        tile.icon,
+                        scale(20),
+                        scale(20),
+                        0,
+                        null_mut(),
+                        3, // DI_NORMAL
+                    ) != 0;
+                if !drew_icon {
+                    // No icon: app/title initial, never blank.
+                    let initial = tile
+                        .app
+                        .chars()
+                        .next()
+                        .or_else(|| tile.title.chars().next())
+                        .map(|c| c.to_uppercase().collect::<String>())
+                        .unwrap_or_default();
+                    draw_center(&initial, cx, ty + 22, 14, font_name_active, TEXT2);
+                }
+                let title_color = if i == highlight {
+                    TEXT1
+                } else if tile.minimized {
+                    TEXT_DIM
                 } else {
-                    "Battery".into()
-                },
-                if low { RED_TEXT } else { TEXT1 },
-                if st.stats.plugged { GREEN } else { TEXT2 },
-            ));
-        }
-        for (i, (value, caption, vcolor, ccolor)) in ring_labels.iter().enumerate() {
-            let cx = centers[i] as i32;
-            draw_center(value, cx, 137 + dy, 26, font_ring, *vcolor);
-            // Plugged in: bolt glyph left of the caption, group
-            // centered on the ring.
-            if i == 2 && st.stats.plugged {
-                SelectObject(mem, font_caption);
-                let mut extent = POINT::default();
-                let ct = wide(caption);
-                GetTextExtentPoint32W(mem, ct.as_ptr(), ct.len() as i32 - 1, &mut extent);
-                let text_w = (extent.x as f32 / scale_f) as i32;
-                let gx = cx - (12 + 2 + text_w) / 2;
-                draw_center("\u{E945}", gx + 6, 168 + dy, 8, font_wifi_icon, GREEN);
-                draw(
-                    caption,
-                    gx + 14,
-                    gx + 14 + 80,
-                    168 + dy,
-                    0x0,
-                    font_caption,
-                    *ccolor,
-                );
-            } else {
-                draw_center(caption, cx, 168 + dy, 40, font_caption, *ccolor);
+                    TEXT2
+                };
+                draw_center(&tile.title, cx, ty + 38, 29, font_caption, title_color);
+                if !tile.app.is_empty() {
+                    draw_center(&tile.app, cx, ty + 49, 29, font_caption, TEXT_DIM);
+                }
             }
         }
 
-        // Bottom row, same format three times: icon + label in
-        // columns under the rings (WiFi, Bluetooth, uptime).
-        // Labels ellipsize inside their column.
-        let wifi_glyph = if st.stats.wifi_ssid.is_empty() {
-            "\u{E701}"
-        } else {
-            match st.stats.wifi_signal.unwrap_or(0) {
-                0..=25 => "\u{E872}",
-                26..=50 => "\u{E873}",
-                51..=75 => "\u{E874}",
-                _ => "\u{E701}",
+        if st.map_tiles.is_empty() {
+            // Ring values + captions. Centers shared with rasterizer.
+            let centers = nopilot::overlay::ring_centers(st.stats.battery_pct.is_some());
+            let cpu_text = nopilot::overlay::ring_value_text(st.stats.cpu_pct);
+            let mut ring_labels: Vec<(String, String, u32, u32)> = vec![
+                (cpu_text, "CPU".into(), TEXT1, TEXT2),
+                (
+                    nopilot::overlay::ring_value_text(Some(st.stats.ram_pct)),
+                    "Memory".into(),
+                    TEXT1,
+                    TEXT2,
+                ),
+            ];
+            if let Some(batt) = st.stats.battery_pct {
+                let low = batt <= 20 && !st.stats.plugged;
+                ring_labels.push((
+                    nopilot::overlay::ring_value_text(Some(batt as u32)),
+                    if st.stats.charging {
+                        "Charging".into()
+                    } else if st.stats.plugged {
+                        "Plugged".into()
+                    } else {
+                        "Battery".into()
+                    },
+                    if low { RED_TEXT } else { TEXT1 },
+                    if st.stats.plugged { GREEN } else { TEXT2 },
+                ));
             }
-        };
-        let wifi_text = if st.stats.wifi_ssid.is_empty() {
-            "No Wi-Fi".to_string()
-        } else {
-            st.stats.wifi_ssid.clone()
-        };
-        let bt_text = if st.stats.bluetooth.is_empty() {
-            "Bluetooth".to_string()
-        } else {
-            st.stats.bluetooth.clone()
-        };
-        let bottom = [
-            (wifi_glyph, wifi_text),
-            ("\u{E702}", bt_text),
-            (
-                "\u{E823}",
-                nopilot::overlay::format_uptime(st.stats.uptime_ms),
-            ),
-        ];
-        for (i, (glyph, text)) in bottom.iter().enumerate() {
-            let cx = [63, 150, 237][i];
-            SelectObject(mem, font_caption);
-            let mut extent = POINT::default();
-            let wt = wide(text);
-            GetTextExtentPoint32W(mem, wt.as_ptr(), wt.len() as i32 - 1, &mut extent);
-            let text_w = ((extent.x as f32 / scale_f) as i32).min(64);
-            let gx = cx - (14 + 4 + text_w) / 2;
-            draw_center(glyph, gx + 7, 190 + dy, 10, font_wifi_icon, TEXT2);
-            draw(
-                text,
-                gx + 18,
-                gx + 18 + 64,
-                190 + dy,
-                0x0,
-                font_caption,
-                TEXT2,
-            );
+            for (i, (value, caption, vcolor, ccolor)) in ring_labels.iter().enumerate() {
+                let cx = centers[i] as i32;
+                draw_center(value, cx, 137 + dy, 26, font_ring, *vcolor);
+                // Plugged in: bolt glyph left of the caption, group
+                // centered on the ring.
+                if i == 2 && st.stats.plugged {
+                    SelectObject(mem, font_caption);
+                    let mut extent = POINT::default();
+                    let ct = wide(caption);
+                    GetTextExtentPoint32W(mem, ct.as_ptr(), ct.len() as i32 - 1, &mut extent);
+                    let text_w = (extent.x as f32 / scale_f) as i32;
+                    let gx = cx - (12 + 2 + text_w) / 2;
+                    draw_center("\u{E945}", gx + 6, 168 + dy, 8, font_wifi_icon, GREEN);
+                    draw(
+                        caption,
+                        gx + 14,
+                        gx + 14 + 80,
+                        168 + dy,
+                        0x0,
+                        font_caption,
+                        *ccolor,
+                    );
+                } else {
+                    draw_center(caption, cx, 168 + dy, 40, font_caption, *ccolor);
+                }
+            }
+
+            // Bottom row, same format three times: icon + label in
+            // columns under the rings (WiFi, Bluetooth, uptime).
+            // Labels ellipsize inside their column.
+            let wifi_glyph = if st.stats.wifi_ssid.is_empty() {
+                "\u{E701}"
+            } else {
+                match st.stats.wifi_signal.unwrap_or(0) {
+                    0..=25 => "\u{E872}",
+                    26..=50 => "\u{E873}",
+                    51..=75 => "\u{E874}",
+                    _ => "\u{E701}",
+                }
+            };
+            let wifi_text = if st.stats.wifi_ssid.is_empty() {
+                "No Wi-Fi".to_string()
+            } else {
+                st.stats.wifi_ssid.clone()
+            };
+            let bt_text = if st.stats.bluetooth.is_empty() {
+                "Bluetooth".to_string()
+            } else {
+                st.stats.bluetooth.clone()
+            };
+            let bottom = [
+                (wifi_glyph, wifi_text),
+                ("\u{E702}", bt_text),
+                (
+                    "\u{E823}",
+                    nopilot::overlay::format_uptime(st.stats.uptime_ms),
+                ),
+            ];
+            for (i, (glyph, text)) in bottom.iter().enumerate() {
+                let cx = [63, 150, 237][i];
+                SelectObject(mem, font_caption);
+                let mut extent = POINT::default();
+                let wt = wide(text);
+                GetTextExtentPoint32W(mem, wt.as_ptr(), wt.len() as i32 - 1, &mut extent);
+                let text_w = ((extent.x as f32 / scale_f) as i32).min(64);
+                let gx = cx - (14 + 4 + text_w) / 2;
+                draw_center(glyph, gx + 7, 190 + dy, 10, font_wifi_icon, TEXT2);
+                draw(
+                    text,
+                    gx + 18,
+                    gx + 18 + 64,
+                    190 + dy,
+                    0x0,
+                    font_caption,
+                    TEXT2,
+                );
+            }
         }
 
         BitBlt(hdc, 0, 0, pw as i32, ph as i32, mem, 0, 0, 0x00CC_0020); // SRCCOPY
@@ -4281,7 +4553,7 @@ fn load_config() -> Config {
             }
             let _ = std::fs::write(
                 &path,
-                "# NoPilot config\n# arm_key = copilot | caps\narm_key = copilot\nedge_fraction = 0.12\nsensitivity = 1.0\n# now_playing = on | off (row in the overlay)\nnow_playing = on\n# now_playing_tap = on | off (center tap play/pause)\nnow_playing_tap = on\n# tap_movement = 0.03 (max tap travel, fraction of pad width)\ntap_movement = 0.03\n# now_playing_flicks = on | off (center flick next/previous)\nnow_playing_flicks = on\n# flick_distance = 0.10 (min flick travel, fraction of pad width)\nflick_distance = 0.10\n# animations = on | off (overlay motion; Windows reduced-motion wins)\nanimations = on\n",
+                "# NoPilot config\n# arm_key = copilot | caps\narm_key = copilot\nedge_fraction = 0.12\nsensitivity = 1.0\n# now_playing = on | off (row in the overlay)\nnow_playing = on\n# now_playing_tap = on | off (center tap play/pause)\nnow_playing_tap = on\n# tap_movement = 0.03 (max tap travel, fraction of pad width)\ntap_movement = 0.03\n# now_playing_flicks = on | off (center flick next/previous)\nnow_playing_flicks = on\n# flick_distance = 0.10 (min flick travel, fraction of pad width)\nflick_distance = 0.10\n# animations = on | off (overlay motion; Windows reduced-motion wins)\nanimations = on\n# window_map = on | off (center dwell opens recent windows, slide, lift to switch)\nwindow_map = on\n# window_map_dwell_ms = 300 (still center press that opens the map)\nwindow_map_dwell_ms = 300\n# window_map_tiles = 8 (recent windows shown, 2-8)\nwindow_map_tiles = 8\n",
             );
             Config::default()
         }
@@ -4366,6 +4638,9 @@ pub fn run(probe: bool) -> i32 {
             media_flash_dir: 0,
             armed_at_ms: 0,
             reduced_motion: false,
+            map_tiles: Vec::new(),
+            map_open_at_ms: 0,
+            dwell_timer_for: None,
             device: null_mut(),
             x_range: (0, 1000),
             y_range: (0, 1000),
