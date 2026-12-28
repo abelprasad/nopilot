@@ -1,0 +1,32 @@
+name: bakeoff
+on:
+  push:
+    branches: ["spike/**"]
+  workflow_dispatch:
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build probe (zero deps)
+        run: cargo build --release --manifest-path tools/bakeoff/probe/Cargo.toml
+      - name: Build fake player (windows crate, never ships)
+        run: cargo build --release --manifest-path tools/bakeoff/fake-player/Cargo.toml
+      - name: Build nopilot baseline size
+        run: cargo build --release
+      - name: Sizes
+        shell: pwsh
+        run: |
+          Get-Item target/release/nopilot.exe, tools/bakeoff/probe/target/release/now-playing-probe.exe, tools/bakeoff/fake-player/target/release/fake-player.exe | Select-Object Name, Length
+      - name: Probe no-session activation check
+        shell: pwsh
+        run: |
+          tools/bakeoff/probe/target/release/now-playing-probe.exe read
+          Write-Host "probe exit=$LASTEXITCODE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: now-playing-bakeoff
+          path: |
+            tools/bakeoff/probe/target/release/now-playing-probe.exe
+            tools/bakeoff/fake-player/target/release/fake-player.exe

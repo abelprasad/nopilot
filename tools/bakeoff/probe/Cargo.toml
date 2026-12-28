@@ -1,0 +1,13 @@
+[package]
+name = "now-playing-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Bake-off probe: GSMTC read/control over generated vtables, zero dependencies. Never ships."
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -1,0 +1,23 @@
+[package]
+name = "fake-player"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Bake-off test tool: publishes a fake SMTC session so the probe can read and control it. Never ships."
+
+# Throwaway test tool only. The windows crate is allowed here precisely
+# because this binary never ships in NoPilot.
+# Pinned exact: 0.62.2 (verified on docs.rs, Dec 28 2026).
+# Features: Media_Playback = MediaPlayer + CommandManager, and it pulls in
+# Media (SystemMediaTransportControls and friends), which pulls in
+# Foundation (TypedEventHandler). Listed explicitly so the namespaces used
+# in main.rs are visible. Media_Control is the reader-side GSMTC namespace
+# (GlobalSystemMediaTransportControlsSessionManager); the fake player does
+# not need it. Win32_System_Com is only for CoInitializeEx.
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = [
+    "Foundation",
+    "Media",
+    "Media_Playback",
+    "Win32_System_Com",
+] }
