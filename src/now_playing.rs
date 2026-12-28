@@ -192,6 +192,18 @@ pub struct Snapshot {
     pub prev_enabled: bool,
 }
 
+/// The two text lines of the now-playing row. The text pass
+/// ellipsizes by pixels, so these are the full strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowLines<'a> {
+    pub title: &'a str,
+    /// Artist, or the source label when there is no artist and
+    /// more than one session exists. Empty when neither does.
+    pub detail: &'a str,
+    /// Right-aligned source label beside the artist.
+    pub source: Option<&'a str>,
+}
+
 impl Snapshot {
     pub fn from_sessions(sessions: &[SessionInfo], sticky: Option<&str>) -> Self {
         match pick_session(sessions, sticky) {
@@ -277,29 +289,27 @@ impl Snapshot {
         }
     }
 
-    /// One-line row text: "Title — Artist", artist dropped first
-    /// when space is tight, ellipsis last. `max_chars` is a
-    /// character budget; the GDI pass also ellipsizes by pixels,
-    /// so this only needs to be close and never overflow wildly.
-    pub fn row_text(&self, max_chars: usize) -> String {
+    /// Row text, or `None` for the idle "Nothing playing" row:
+    /// no session, or one without a title. The source label
+    /// shows only when more than one session exists, so a
+    /// browser hijack explains itself; it moves to the detail
+    /// line when there is no artist to sit beside.
+    pub fn row_lines(&self) -> Option<RowLines<'_>> {
         if self.status.is_none() || self.title.is_empty() {
-            return "Nothing playing".to_string();
+            return None;
         }
-        let full = if self.artist.is_empty() {
-            self.title.clone()
+        let source = (self.session_count > 1 && !self.source_label.is_empty())
+            .then_some(self.source_label.as_str());
+        let (detail, source) = if self.artist.is_empty() {
+            (source.unwrap_or(""), None)
         } else {
-            format!("{} \u{2014} {}", self.title, self.artist)
+            (self.artist.as_str(), source)
         };
-        if full.chars().count() <= max_chars {
-            return full;
-        }
-        if self.title.chars().count() <= max_chars {
-            return self.title.clone();
-        }
-        let keep = max_chars.saturating_sub(1);
-        let mut out: String = self.title.chars().take(keep).collect();
-        out.push('\u{2026}');
-        out
+        Some(RowLines {
+            title: &self.title,
+            detail,
+            source,
+        })
     }
 }
 
@@ -453,41 +463,93 @@ mod tests {
         let snap = Snapshot::from_sessions(&[], None);
         assert_eq!(snap.status, None);
         assert!(!snap.is_playing());
-        assert_eq!(snap.row_text(40), "Nothing playing");
+        assert_eq!(snap.row_lines(), None);
     }
 
-    #[test]
-    fn row_text_artist_dropped_first_then_ellipsis() {
-        let snap = Snapshot {
-            title: "A Very Long Song Title Here".into(),
-            artist: "Some Artist".into(),
+    fn row(artist: &str, source: &str, session_count: usize) -> Snapshot {
+        Snapshot {
+            title: "Song".into(),
+            artist: artist.into(),
             status: Some(PlaybackStatus::Playing),
-            source_label: "Spotify".into(),
-            session_count: 1,
+            source_label: source.into(),
+            session_count,
             ..Snapshot::default()
-        };
-        assert_eq!(
-            snap.row_text(60),
-            "A Very Long Song Title Here \u{2014} Some Artist"
-        );
-        assert_eq!(snap.row_text(30), "A Very Long Song Title Here");
-        let cut = snap.row_text(10);
-        assert_eq!(cut.chars().count(), 10);
-        assert!(cut.ends_with('\u{2026}'));
+        }
     }
 
     #[test]
-    fn row_text_unicode_safe() {
-        let snap = Snapshot {
-            title: "\u{1F525}".repeat(50),
-            artist: "e\u{301}clair".into(),
-            status: Some(PlaybackStatus::Paused),
-            source_label: String::new(),
-            session_count: 1,
-            ..Snapshot::default()
-        };
-        let cut = snap.row_text(12);
-        assert_eq!(cut.chars().count(), 12);
+    fn row_lines_idle_without_status_or_title() {
+        let mut snap = row("Artist", "Spotify", 2);
+        snap.status = None;
+        assert_eq!(snap.row_lines(), None);
+        // An untitled session is idle too, even while it
+        // reports Playing. Same rule as tap_action.
+        let mut snap = row("Artist", "Spotify", 2);
+        snap.title.clear();
+        assert_eq!(snap.row_lines(), None);
+        assert_eq!(snap.tap_action(), None);
+    }
+
+    #[test]
+    fn row_lines_source_only_with_multiple_sessions() {
+        assert_eq!(
+            row("Artist", "Spotify", 1).row_lines(),
+            Some(RowLines {
+                title: "Song",
+                detail: "Artist",
+                source: None,
+            })
+        );
+        assert_eq!(
+            row("Artist", "Spotify", 2).row_lines(),
+            Some(RowLines {
+                title: "Song",
+                detail: "Artist",
+                source: Some("Spotify"),
+            })
+        );
+        // Nothing to label: the artist keeps the full width.
+        assert_eq!(
+            row("Artist", "", 2).row_lines(),
+            Some(RowLines {
+                title: "Song",
+                detail: "Artist",
+                source: None,
+            })
+        );
+    }
+
+    #[test]
+    fn row_lines_no_artist_moves_source_to_detail() {
+        assert_eq!(
+            row("", "Brave", 2).row_lines(),
+            Some(RowLines {
+                title: "Song",
+                detail: "Brave",
+                source: None,
+            })
+        );
+        // Single session: no label anywhere, detail stays empty.
+        assert_eq!(
+            row("", "Brave", 1).row_lines(),
+            Some(RowLines {
+                title: "Song",
+                detail: "",
+                source: None,
+            })
+        );
+    }
+
+    #[test]
+    fn row_lines_keep_full_unicode_text() {
+        // No character budget here: the text pass ellipsizes by
+        // pixels, so nothing can split a multi-byte title.
+        let title = "\u{1F525}".repeat(50);
+        let mut snap = row("e\u{301}clair", "", 1);
+        snap.title = title.clone();
+        let lines = snap.row_lines().unwrap();
+        assert_eq!(lines.title, title);
+        assert_eq!(lines.detail, "e\u{301}clair");
     }
 
     #[test]

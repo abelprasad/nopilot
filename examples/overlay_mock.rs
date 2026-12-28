@@ -62,7 +62,6 @@ fn main() {
                 count: 8,
                 highlight: 2,
                 current: 0,
-                minimized_mask: 0b0010_0000,
                 progress: 1.0,
             }),
             charging: true,

@@ -12,25 +12,37 @@
 use crate::Edge;
 
 pub const OVERLAY_W: u32 = 300;
-pub const OVERLAY_H: u32 = 204;
-/// Extra card height for the now-playing row between the
-/// sliders and the stats rings. The row always renders (dim
-/// when nothing plays) so the card height never jumps.
-pub const NOW_PLAYING_H: u32 = 24;
-/// Now-playing text baseline (96-DPI px), shared with text pass.
-pub const NOW_PLAYING_BASELINE: i32 = 114;
-/// Ring center y (96-DPI px), shared with the text pass.
-pub const RING_CY: f32 = 132.0;
+pub const OVERLAY_H: u32 = 214;
+/// Extra card height for the two-line now-playing row between
+/// the sliders and the stats rings. The row always renders
+/// (dim when nothing plays) so the card height never jumps.
+pub const NOW_PLAYING_H: u32 = 40;
+/// Now-playing text baselines (96-DPI px), shared with the
+/// text pass: title line, detail line under it, and the
+/// middle line for the glyph and the idle text.
+pub const NOW_PLAYING_BASELINE: i32 = 112;
+pub const NOW_PLAYING_DETAIL_BASELINE: i32 = 127;
+pub const NOW_PLAYING_MID_BASELINE: i32 = 119;
+/// Ring geometry (96-DPI px). Center y is shared with the
+/// text pass; the radius runs to the middle of the stroke.
+pub const RING_CY: f32 = 135.0;
+pub const RING_R: f32 = 22.5;
+pub const RING_STROKE: f32 = 5.0;
 
 /// Extra card height while Window map tiles replace the
 /// rings/bottom row. Same with or without the now-playing
 /// row, so opening the map grows the card by one fixed step.
-pub const MAP_EXTRA_H: u32 = 26;
-/// Tile size and gap (96-DPI px): 4 across fits the 300 px
-/// card with 13 px margins, 2 rows under the sliders.
-pub const TILE_W: f32 = 64.0;
-pub const TILE_H: f32 = 52.0;
-pub const TILE_GAP: f32 = 6.0;
+pub const MAP_EXTRA_H: u32 = 18;
+/// Baseline of the highlighted window's full title above the
+/// tiles, and the top of the first tile row (96-DPI px, both
+/// before the now-playing shift).
+pub const MAP_TITLE_BASELINE: i32 = 116;
+pub const MAP_TILES_TOP: f32 = 128.0;
+/// Tile size and gap (96-DPI px): 4 across spans exactly the
+/// slider bar width, 2 rows under the title line.
+pub const TILE_W: f32 = 62.0;
+pub const TILE_H: f32 = 44.0;
+pub const TILE_GAP: f32 = 4.0;
 
 pub fn overlay_h(now_playing: bool, map_open: bool) -> u32 {
     let base = if now_playing {
@@ -49,11 +61,15 @@ pub fn overlay_h(now_playing: bool, map_open: bool) -> u32 {
 /// pass and the text/icon pass. Fixed slots: slot i never
 /// moves while the map is open, whatever the tile count.
 pub fn tile_rect(index: usize, now_playing: bool) -> (f32, f32, f32, f32) {
-    let top = if now_playing { 132.0 } else { 108.0 };
+    let top = if now_playing {
+        MAP_TILES_TOP + NOW_PLAYING_H as f32
+    } else {
+        MAP_TILES_TOP
+    };
     let col = (index % crate::window_map::MAP_COLS) as f32;
     let row = (index / crate::window_map::MAP_COLS) as f32;
     (
-        13.0 + col * (TILE_W + TILE_GAP),
+        BAR_X + col * (TILE_W + TILE_GAP),
         top + row * (TILE_H + TILE_GAP),
         TILE_W,
         TILE_H,
@@ -68,8 +84,6 @@ pub struct MapView {
     pub count: usize,
     pub highlight: usize,
     pub current: usize,
-    /// Bit i set: tile i is a minimized window, drawn dimmer.
-    pub minimized_mask: u8,
     pub progress: f32,
 }
 
@@ -235,15 +249,14 @@ fn draw_bar(px: &mut [u32], width: u32, scale: f32, bar: &Bar) {
 struct Ring {
     cx: f32,
     value: Option<f32>, // 0..=1
-    top: u32,
-    bottom: u32,
+    color: u32,
     track: u32,
 }
 
 fn draw_ring(px: &mut [u32], width: u32, scale: f32, ring: &Ring, cy_base: f32) {
     let (cx, cy) = (ring.cx * scale, cy_base * scale);
-    let radius = 20.0 * scale;
-    let half_stroke = 2.0 * scale;
+    let radius = RING_R * scale;
+    let half_stroke = RING_STROKE / 2.0 * scale;
     let extent = radius + half_stroke + 1.0;
     let x0 = (cx - extent).max(0.0) as u32;
     let x1 = ((cx + extent) as u32).min(width);
@@ -251,13 +264,21 @@ fn draw_ring(px: &mut [u32], width: u32, scale: f32, ring: &Ring, cy_base: f32) 
     let y1 = ((cy + extent) as u32).min((px.len() as u32) / width);
     // Round caps close the gap early near full: cap sweep at 340
     // degrees for 1-99, only 100 draws a closed ring.
-    let sweep = ring.value.map(|v| {
+    let sweep = ring.value.map_or(0.0f32, |v| {
         if v >= 0.999 {
             360.0
         } else {
             (v.clamp(0.0, 1.0) * 360.0).min(340.0)
         }
     });
+    // Round cap centers, fixed for the whole ring: the start
+    // sits at 12 o'clock, the end takes one sin/cos here
+    // instead of one per pixel.
+    let (sin, cos) = sweep.to_radians().sin_cos();
+    let start_cap = (cx, cy - radius);
+    let end_cap = (cx + radius * sin, cy - radius * cos);
+    let track = rgb(ring.track);
+    let fill = rgb(ring.color);
     for j in y0..y1 {
         for i in x0..x1 {
             let (fx, fy) = (i as f32 + 0.5, j as f32 + 0.5);
@@ -270,30 +291,23 @@ fn draw_ring(px: &mut [u32], width: u32, scale: f32, ring: &Ring, cy_base: f32) 
             }
             let idx = (j * width + i) as usize;
             let mut color = unpack(px[idx]);
-            color = blend(color, rgb(ring.track), track_cov);
-            if let Some(sweep) = sweep {
-                if sweep > 0.0 {
-                    // Angle clockwise from 12 o'clock.
-                    let mut ang = dx.atan2(-dy).to_degrees();
-                    if ang < 0.0 {
-                        ang += 360.0;
-                    }
-                    let in_arc = ang <= sweep;
-                    // Round caps at start (top) and end of sweep.
-                    let cap = |deg: f32| {
-                        let rad = deg.to_radians();
-                        let (ex, ey) = (cx + radius * rad.sin(), cy - radius * rad.cos());
-                        ((fx - ex).powi(2) + (fy - ey).powi(2)).sqrt() - half_stroke
-                    };
-                    let arc_dist = if in_arc {
-                        annulus.min(cap(0.0)).min(cap(sweep))
-                    } else {
-                        cap(0.0).min(cap(sweep))
-                    };
-                    let t = ((fy - (cy - radius)) / (2.0 * radius)).clamp(0.0, 1.0);
-                    let grad = lerp(rgb(ring.top), rgb(ring.bottom), t);
-                    color = blend(color, grad, coverage(arc_dist));
+            color = blend(color, track, track_cov);
+            if sweep > 0.0 {
+                // Angle clockwise from 12 o'clock.
+                let mut ang = dx.atan2(-dy).to_degrees();
+                if ang < 0.0 {
+                    ang += 360.0;
                 }
+                let cap = |(ex, ey): (f32, f32)| {
+                    ((fx - ex).powi(2) + (fy - ey).powi(2)).sqrt() - half_stroke
+                };
+                let caps = cap(start_cap).min(cap(end_cap));
+                let arc_dist = if ang <= sweep {
+                    annulus.min(caps)
+                } else {
+                    caps
+                };
+                color = blend(color, fill, coverage(arc_dist));
             }
             px[idx] = pack(color);
         }
@@ -388,7 +402,7 @@ fn draw_flash_ripple(px: &mut [u32], width: u32, scale: f32, flash: MediaFlash) 
         return;
     }
     let cx = (28.0 + flash.dir as f32 * 10.0 * ease_out_cubic(progress)) * scale;
-    let cy = (NOW_PLAYING_BASELINE as f32 - 6.0) * scale;
+    let cy = (NOW_PLAYING_MID_BASELINE as f32 - 3.0) * scale;
     let radius = (5.0 + 9.0 * ease_out_cubic(progress)) * scale;
     let half_stroke = 1.0 * scale;
     let extent = radius + half_stroke + 1.0;
@@ -412,61 +426,70 @@ fn draw_flash_ripple(px: &mut [u32], width: u32, scale: f32, flash: MediaFlash) 
     }
 }
 
-/// Tile backgrounds, highlight outline, current dot. The
-/// highlight is an accent outline plus a lighter fill; the
-/// current window gets a green dot so dwell+lift no-op is
-/// visible before the finger moves.
+/// Highlight tile and current dot. Only the highlighted tile
+/// gets a fill and an accent outline; the rest are just icon
+/// and title on the card. The current window keeps a green
+/// dot beside its icon wherever the highlight is, so the
+/// dwell+lift no-op is visible before the finger moves.
 fn draw_tiles(px: &mut [u32], width: u32, scale: f32, state: &OverlayState, map: MapView) {
     let height = (px.len() as u32) / width;
     let fade = ease_out_cubic(map.progress);
-    for i in 0..map.count.min(8) {
-        let (tx, ty, tw, th) = tile_rect(i, state.now_playing);
+    let count = map.count.min(8);
+    if map.highlight < count {
+        let (tx, ty, tw, th) = tile_rect(map.highlight, state.now_playing);
         let (x, y, w, h) = (tx * scale, ty * scale, tw * scale, th * scale);
         let r = 10.0 * scale;
-        let highlighted = i == map.highlight;
-        let minimized = map.minimized_mask & (1 << i) != 0;
-        let fill = if highlighted {
-            rgb(0x3A3A3C)
-        } else if minimized {
-            rgb(0x232325)
-        } else {
-            rgb(0x2C2C2E)
-        };
-        let fill = lerp(rgb(0x1C1C1E), fill, fade);
-        let x0 = (x - 2.0).max(0.0) as u32;
-        let x1 = ((x + w + 2.0) as u32).min(width);
-        let y0 = (y - 2.0).max(0.0) as u32;
-        let y1 = ((y + h + 2.0) as u32).min(height);
+        // The outline straddles the tile edge, so the loop
+        // reaches past it by a margin that grows with DPI.
+        let pad = 2.0 * scale;
+        let x0 = (x - pad).max(0.0) as u32;
+        let x1 = ((x + w + pad) as u32).min(width);
+        let y0 = (y - pad).max(0.0) as u32;
+        let y1 = ((y + h + pad) as u32).min(height);
         for j in y0..y1 {
-            for i2 in x0..x1 {
-                let (fx, fy) = (i2 as f32 + 0.5, j as f32 + 0.5);
+            for i in x0..x1 {
+                let (fx, fy) = (i as f32 + 0.5, j as f32 + 0.5);
                 let dist = rounded_rect_sdf(fx, fy, x, y, w, h, r);
+                // 2 px outline centered on the tile edge.
+                let outline = coverage(dist.abs() - 1.0 * scale);
                 let mask = coverage(dist);
-                if mask <= 0.0 && !highlighted {
+                if mask <= 0.0 && outline <= 0.0 {
                     continue;
                 }
-                let idx = (j * width + i2) as usize;
-                let mut color = blend(unpack(px[idx]), fill, mask);
-                if highlighted {
-                    // 2 px outline just inside the tile edge.
-                    let outline = coverage(dist.abs() - 1.0 * scale);
-                    color = blend(color, rgb(0x0A84FF), outline * fade);
+                let idx = (j * width + i) as usize;
+                let color = blend(unpack(px[idx]), rgb(0x3A3A3C), mask * fade);
+                px[idx] = pack(blend(color, rgb(0x0A84FF), outline * fade));
+            }
+        }
+    }
+    // `current` is usize::MAX when no window is current.
+    if map.current < count {
+        let (tx, ty, tw, _) = tile_rect(map.current, state.now_playing);
+        let cx = (tx + tw / 2.0 + 14.0) * scale;
+        let cy = (ty + 7.0) * scale;
+        let radius = 2.5 * scale;
+        let extent = radius + 1.0;
+        let x0 = (cx - extent).max(0.0) as u32;
+        let x1 = ((cx + extent).ceil() as u32).min(width);
+        let y0 = (cy - extent).max(0.0) as u32;
+        let y1 = ((cy + extent).ceil() as u32).min(height);
+        for j in y0..y1 {
+            for i in x0..x1 {
+                let (fx, fy) = (i as f32 + 0.5, j as f32 + 0.5);
+                let dist = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
+                let cov = coverage(dist - radius);
+                if cov <= 0.0 {
+                    continue;
                 }
-                if i == map.current {
-                    // Current dot, top-right corner of the tile,
-                    // clear of icon/title/app text below it.
-                    let (cx, cy) = (x + w - 8.0 * scale, y + 8.0 * scale);
-                    let d = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
-                    color = blend(color, rgb(0x30D158), coverage(d - 2.5 * scale) * fade);
-                }
-                px[idx] = pack(color);
+                let idx = (j * width + i) as usize;
+                px[idx] = pack(blend(unpack(px[idx]), rgb(0x30D158), cov * fade));
             }
         }
     }
 }
 
 /// Render the shape pass at `scale` (dpi/96). Returns packed
-/// 0x00RRGGBB pixels, row-major, OVERLAY_W*scale by OVERLAY_H*scale.
+/// 0x00RRGGBB pixels, row-major, OVERLAY_W*scale by overlay_h()*scale.
 pub fn render(state: &OverlayState, scale: f32) -> (u32, u32, Vec<u32>) {
     let scale = scale.clamp(0.5, 4.0);
     let width = (OVERLAY_W as f32 * scale).round() as u32;
@@ -546,15 +569,13 @@ pub fn render(state: &OverlayState, scale: f32) -> (u32, u32, Vec<u32>) {
         Ring {
             cx: centers[0],
             value: state.cpu_pct.map(|v| v as f32 / 100.0 * sweep),
-            top: 0xBF5AF2,
-            bottom: 0xBF5AF2,
+            color: 0xBF5AF2,
             track: 0x3D2848,
         },
         Ring {
             cx: centers[1],
             value: Some(state.memory_pct as f32 / 100.0 * sweep),
-            top: 0x64D2FF,
-            bottom: 0x64D2FF,
+            color: 0x64D2FF,
             track: 0x233E45,
         },
     ];
@@ -563,8 +584,7 @@ pub fn render(state: &OverlayState, scale: f32) -> (u32, u32, Vec<u32>) {
         rings.push(Ring {
             cx: centers[2],
             value: Some(batt as f32 / 100.0 * sweep),
-            top: if low { 0xFF453A } else { 0x30D158 },
-            bottom: if low { 0xFF453A } else { 0x30D158 },
+            color: if low { 0xFF453A } else { 0x30D158 },
             track: if low { 0x492424 } else { 0x20402A },
         });
     }
@@ -602,7 +622,7 @@ mod tests {
     #[test]
     fn geometry_and_background() {
         let (w, h, px) = render(&state(), 1.0);
-        assert_eq!((w, h), (300, 204));
+        assert_eq!((w, h), (300, 214));
         assert_eq!(at(&px, w, 150, 8), 0x1C1C1E);
         assert_eq!(at(&px, w, 150, 100), 0x2C2C2E); // hairline
     }
@@ -637,15 +657,20 @@ mod tests {
     #[test]
     fn rings_drawn_with_tracks() {
         let (w, _, px) = render(&state(), 1.0);
-        // CPU ring top point (63, 132-20=112): arc start, purple.
-        let cpu_top = at(&px, w, 63, 112);
-        assert!((cpu_top >> 16) & 0xFF > 150, "{cpu_top:06X}");
+        // CPU ring top point (63, 135-22.5=112.5): arc start.
+        assert_eq!(at(&px, w, 63, 112), 0xBF5AF2);
+        // CPU 23%: left point (270deg) is past the 83deg sweep.
+        assert_eq!(at(&px, w, 40, 135), 0x3D2848);
         // Memory 61%: bottom of ring (180deg) inside 220deg sweep.
-        let mem_bottom = at(&px, w, 150, 152);
-        assert!((mem_bottom >> 8) & 0xFF > 150, "{mem_bottom:06X}");
+        assert_eq!(at(&px, w, 150, 157), 0x64D2FF);
         // Battery 84%: left point (270deg) inside 302deg sweep.
-        let batt_left = at(&px, w, 217, 132);
-        assert!((batt_left >> 8) & 0xFF > 150, "{batt_left:06X}");
+        assert_eq!(at(&px, w, 214, 135), 0x30D158);
+        // 5 px stroke spans 110..115: solid inside, card on both
+        // sides. Row 110 is left out, it is a hair antialiased.
+        assert_eq!(at(&px, w, 63, 111), 0xBF5AF2);
+        assert_eq!(at(&px, w, 63, 114), 0xBF5AF2);
+        assert_eq!(at(&px, w, 63, 109), 0x1C1C1E);
+        assert_eq!(at(&px, w, 63, 116), 0x1C1C1E);
     }
 
     #[test]
@@ -702,14 +727,15 @@ mod tests {
     fn now_playing_row_grows_card_and_shifts_rings() {
         let mut s = state();
         s.now_playing = true;
-        assert_eq!(overlay_h(true, false), 228);
-        assert_eq!(ring_cy(true), 156.0);
+        assert_eq!(overlay_h(false, false), 214);
+        assert_eq!(overlay_h(true, false), 254);
+        assert_eq!(ring_cy(true), 175.0);
         let (w, h, px) = render(&s, 1.0);
-        assert_eq!((w, h), (300, 228));
-        assert_eq!(at(&px, w, 150, 124), 0x2C2C2E); // hairline shifted
-                                                    // CPU ring top point moves 112 -> 136.
-        let cpu_top = at(&px, w, 63, 136);
-        assert!((cpu_top >> 16) & 0xFF > 150, "{cpu_top:06X}");
+        assert_eq!((w, h), (300, 254));
+        // Hairline moves 100 -> 140, CPU ring top 112 -> 152.
+        assert_eq!(at(&px, w, 150, 140), 0x2C2C2E);
+        assert_eq!(at(&px, w, 150, 100), 0x1C1C1E);
+        assert_eq!(at(&px, w, 63, 152), 0xBF5AF2);
         // Row band itself is plain card background; text pass
         // draws glyph + title on top.
         assert_eq!(at(&px, w, 150, 110), 0x1C1C1E);
@@ -756,7 +782,7 @@ mod tests {
         // Ripple stays in the row band: sliders above and
         // rings below the hairline are untouched.
         assert_eq!(plain[..(92 * w) as usize], rippled[..(92 * w) as usize]);
-        assert_eq!(plain[(124 * w) as usize..], rippled[(124 * w) as usize..]);
+        assert_eq!(plain[(140 * w) as usize..], rippled[(140 * w) as usize..]);
         // Progress 1 is already the static card, no pop at end.
         s.media_flash = Some(MediaFlash {
             ok: true,
@@ -781,7 +807,7 @@ mod tests {
     #[test]
     fn scale_two_doubles() {
         let (w, h, px) = render(&state(), 2.0);
-        assert_eq!((w, h), (600, 408));
+        assert_eq!((w, h), (600, 428));
         assert_eq!(px.len(), (w * h) as usize);
     }
 
@@ -789,50 +815,88 @@ mod tests {
     fn window_map_tiles_grow_card_and_highlight() {
         let mut s = state();
         s.now_playing = true;
-        assert_eq!(overlay_h(true, true), 254);
-        assert_eq!(overlay_h(false, true), 230);
+        assert_eq!(overlay_h(true, true), 272);
+        assert_eq!(overlay_h(false, true), 232);
         s.map = Some(MapView {
             count: 8,
             highlight: 1,
             current: 0,
-            minimized_mask: 0b100,
             progress: 1.0,
         });
         let (w, h, px) = render(&s, 1.0);
-        assert_eq!((w, h), (300, 254));
-        // Tile 0 center: plain tile fill, no rings drawn.
-        let (tx, ty, tw, th) = tile_rect(0, true);
-        assert_eq!((tx, ty, tw, th), (13.0, 132.0, 64.0, 52.0));
-        assert_eq!(at(&px, w, 45, 150), 0x2C2C2E);
+        assert_eq!((w, h), (300, 272));
+        // Slots line up with the slider bar, 66 x 48 apart.
+        assert_eq!(tile_rect(0, true), (20.0, 168.0, 62.0, 44.0));
+        assert_eq!(tile_rect(0, false), (20.0, 128.0, 62.0, 44.0));
+        assert_eq!(tile_rect(7, true), (218.0, 216.0, 62.0, 44.0));
+        // Tile 0 is not highlighted: plain card, no fill, and
+        // no rings under the map.
+        assert_eq!(at(&px, w, 51, 190), 0x1C1C1E);
         // Highlighted tile 1: lighter fill, blue outline on edge.
-        assert_eq!(at(&px, w, 115, 150), 0x3A3A3C);
-        let edge = at(&px, w, 83, 158);
-        assert!((edge & 0xFF) > 180, "outline blue: {edge:06X}");
-        // Minimized tile 2 dimmer than a normal tile.
-        assert_eq!(at(&px, w, 185, 150), 0x232325);
-        // Current dot at tile 0 top-right is green.
-        let dot = at(&px, w, 69, 140);
-        assert!((dot >> 8) & 0xFF > 150, "current dot: {dot:06X}");
-        // Second row slot fixed; empty slots stay card bg.
+        assert_eq!(at(&px, w, 117, 190), 0x3A3A3C);
+        assert_eq!(at(&px, w, 86, 190), 0x0A84FF);
+        // Current dot shows on tile 0 without the highlight.
+        assert_eq!(at(&px, w, 64, 174), 0x30D158);
+        // Second row slot fixed; other slots stay card bg.
         s.map = Some(MapView {
             count: 5,
             highlight: 4,
             current: 0,
-            minimized_mask: 0,
             progress: 1.0,
         });
         let (_, _, px) = render(&s, 1.0);
-        assert_eq!(at(&px, w, 45, 208), 0x3A3A3C); // tile 4 highlighted
-        assert_eq!(at(&px, w, 115, 208), 0x1C1C1E); // slot 5 empty
-                                                    // Fade start is the plain card in the tile area.
+        assert_eq!(at(&px, w, 51, 238), 0x3A3A3C);
+        assert_eq!(at(&px, w, 117, 238), 0x1C1C1E);
+        // Fade start is the plain card in the tile area.
         s.map = Some(MapView {
             count: 8,
             highlight: 0,
             current: 0,
-            minimized_mask: 0,
             progress: 0.0,
         });
         let (_, _, px) = render(&s, 1.0);
-        assert_eq!(at(&px, w, 45, 150), 0x1C1C1E);
+        assert_eq!(at(&px, w, 51, 190), 0x1C1C1E);
+        assert_eq!(at(&px, w, 64, 174), 0x1C1C1E);
+    }
+
+    #[test]
+    fn window_map_out_of_range_tiles_draw_nothing() {
+        // No current window reads as usize::MAX, and a stale
+        // index past the count must not paint an empty slot.
+        let mut s = state();
+        s.map = Some(MapView {
+            count: 3,
+            highlight: 5,
+            current: usize::MAX,
+            progress: 1.0,
+        });
+        let (w, _, px) = render(&s, 1.0);
+        let tiles = (MAP_TILES_TOP as u32 * w) as usize;
+        assert!(px[tiles..].iter().all(|p| *p == 0x1C1C1E));
+        s.map = Some(MapView {
+            count: 3,
+            highlight: 5,
+            current: 3,
+            progress: 1.0,
+        });
+        let (_, _, px) = render(&s, 1.0);
+        assert!(px[tiles..].iter().all(|p| *p == 0x1C1C1E));
+    }
+
+    #[test]
+    fn window_map_outline_not_clipped_at_high_dpi() {
+        // The outline reaches 1 px past the tile edge in 96-DPI
+        // units, so at 4x that is 4 device px outside.
+        let mut s = state();
+        s.map = Some(MapView {
+            count: 1,
+            highlight: 0,
+            current: usize::MAX,
+            progress: 1.0,
+        });
+        let (w, _, px) = render(&s, 4.0);
+        // Tile 0 left edge is x = 80; mid height is y = 600.
+        assert_eq!(at(&px, w, 76, 600), 0x0A84FF);
+        assert_eq!(at(&px, w, 74, 600), 0x1C1C1E);
     }
 }
