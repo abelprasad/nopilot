@@ -2377,6 +2377,11 @@ struct State {
     // close/cancel/disarm. Empty means the normal card.
     map_tiles: Vec<crate::winmap::Tile>,
     map_open_at_ms: u64,
+    // Overlay hidden by a successful window switch while
+    // the key is still held, so the switched window opens
+    // unobstructed. The next gesture that needs the card
+    // (slider, tap, flick, map) shows it again.
+    overlay_hidden_by_switch: bool,
     // Dwell timer armed for this pending center contact
     // (id, start tick); a still finger sends no reports, so
     // the dwell needs a timer, not just contacts.
@@ -2684,6 +2689,20 @@ fn sync_dwell_timer() {
     }
 }
 
+/// Bring the card back after a switch hid it. No-activate,
+/// same as arm: showing the card never steals focus from
+/// the window the user just switched to.
+fn show_overlay_if_hidden() {
+    let st = state();
+    if st.overlay_hidden_by_switch && !st.overlay.is_null() {
+        st.overlay_hidden_by_switch = false;
+        unsafe {
+            ShowWindow(st.overlay, SW_SHOWNOACTIVATE);
+            InvalidateRect(st.overlay, null(), 1);
+        }
+    }
+}
+
 fn apply(effect: Effect) {
     let st = state();
     match effect {
@@ -2702,6 +2721,7 @@ fn apply(effect: Effect) {
             }
             st.fade_step = 0;
             st.active_edge = None;
+            st.overlay_hidden_by_switch = false;
             crate::winmap::free_tiles(&mut st.map_tiles);
             st.map_open_at_ms = 0;
             st.dwell_timer_for = None;
@@ -2766,6 +2786,7 @@ fn apply(effect: Effect) {
             }
         },
         Effect::Disarmed => unsafe {
+            st.overlay_hidden_by_switch = false;
             if let Some(worker) = &st.media {
                 worker.release();
             }
@@ -2816,6 +2837,7 @@ fn apply(effect: Effect) {
             SetCursorPos(st.saved_cursor.x, st.saved_cursor.y);
         },
         Effect::SetLevel(edge, level) => {
+            show_overlay_if_hidden();
             st.active_edge = Some(edge);
             let pct = (level.clamp(0.0, 1.0) * 100.0).round() as i32;
             match edge {
@@ -2856,6 +2878,7 @@ fn apply(effect: Effect) {
             request_frame();
         }
         Effect::CenterTap => {
+            show_overlay_if_hidden();
             // Explicit direction from the displayed status,
             // never a toggle. No displayed session (or a status
             // that is neither playing nor paused) is a no-op
@@ -2904,6 +2927,7 @@ fn apply(effect: Effect) {
             }
         }
         Effect::CenterFlick(next) => {
+            show_overlay_if_hidden();
             // Explicit skip on the displayed session, only
             // when it reports that direction enabled. No
             // media-key fallback, no retry. The title
@@ -2953,32 +2977,60 @@ fn apply(effect: Effect) {
             }
         }
         Effect::WindowMapOpen => {
+            show_overlay_if_hidden();
             open_window_map();
         }
         Effect::WindowMapHighlight(_) => {
-            request_frame();
+            // Highlight paints now, not on the coalesced
+            // frame: at swipe speed a 16 ms queue reads as
+            // the highlight trailing the finger.
+            let st = state();
+            if !st.overlay.is_null() {
+                st.last_paint_ms = unsafe { GetTickCount64() };
+                unsafe { InvalidateRect(st.overlay, null(), 1) };
+            }
         }
         Effect::WindowMapSwitch(index) => {
             // Frozen list: switch target is the tile the
             // finger lifted on, whatever changed since open.
             let target = st.map_tiles.get(index).map(|tile| tile.hwnd);
+            let tiles = st.map_tiles.len();
             close_window_map();
-            let ok = target.map(crate::winmap::switch_to).unwrap_or(false);
-            trace_line(
-                if ok {
-                    "window-map switch ok"
-                } else {
-                    "window-map switch failed"
+            // Hide the card before asking for foreground:
+            // the topmost overlay must not sit over the
+            // window being opened, and the switch must not
+            // race the card shrinking back. Still armed,
+            // cursor still clipped; only the card goes away.
+            // Release-before-lift cancel already happened in
+            // the core if it was going to: this is lift, the
+            // commit point.
+            if !st.overlay.is_null() {
+                unsafe { ShowWindow(st.overlay, SW_HIDE) };
+            }
+            let report =
+                target.map(|hwnd| crate::winmap::switch_to(hwnd, st.cfg.window_map_alt_trick));
+            let ok = report.as_ref().map(|r| r.ok).unwrap_or(false);
+            trace_line(match &report {
+                Some(report) => {
+                    format!(
+                        "window-map switch idx={index} tiles={tiles} {}",
+                        report.line
+                    )
                 }
-                .to_string(),
-            );
-            if !ok {
+                None => format!("window-map switch idx={index} tiles={tiles} ok=0 rung=notile"),
+            });
+            if ok {
+                // Card stays hidden until the next gesture
+                // or disarm; the switched window is the UI now.
+                st.overlay_hidden_by_switch = true;
+            } else {
                 // Dim flash, no error text in the overlay.
                 st.media_flash_ok = false;
                 st.media_flash_dir = 0;
                 st.media_flash_until_ms = unsafe { GetTickCount64() } + 350;
                 if !st.overlay.is_null() {
                     unsafe {
+                        ShowWindow(st.overlay, SW_SHOWNOACTIVATE);
                         SetTimer(st.overlay, 4, 350, null_mut());
                         InvalidateRect(st.overlay, null(), 1);
                     }
@@ -3280,8 +3332,12 @@ fn gesture_trace_report() -> String {
         match (*std::ptr::addr_of!(STATE)).as_ref() {
             Some(st) if !st.trace.is_empty() => {
                 out += &format!(
-                    "config sensitivity={} edge_fraction={} finger_slots={:?}\n",
-                    st.cfg.sensitivity, st.cfg.edge_fraction, st.finger_links
+                    "config sensitivity={} edge_fraction={} finger_slots={:?} window_map_slide={} window_map_alt_trick={}\n",
+                    st.cfg.sensitivity,
+                    st.cfg.edge_fraction,
+                    st.finger_links,
+                    st.cfg.window_map_slide,
+                    st.cfg.window_map_alt_trick
                 );
                 st.trace.iter().cloned().collect()
             }
@@ -3465,10 +3521,11 @@ fn handle_report(report: &mut [u8], size_hid: usize, count: usize, at_ms: u64) {
             {
                 st.last_trace_slide_ms = contact.at_ms;
                 trace_line(format!(
-                    "{kind} id={id} tip={tip:?} x={:.3} y={:.3} edge={edge:?} delta={delta:+.3} level={level:?} reanchors={}",
+                    "{kind} id={id} tip={tip:?} x={:.3} y={:.3} edge={edge:?} delta={delta:+.3} level={level:?} reanchors={} map_hl={:?}",
                     contact.x,
                     contact.y,
-                    st.machine.slide.map(|s| s.reanchors).unwrap_or(0)
+                    st.machine.slide.map(|s| s.reanchors).unwrap_or(0),
+                    st.machine.map.map(|g| g.highlight)
                 ));
             }
         }
@@ -4553,7 +4610,7 @@ fn load_config() -> Config {
             }
             let _ = std::fs::write(
                 &path,
-                "# NoPilot config\n# arm_key = copilot | caps\narm_key = copilot\nedge_fraction = 0.12\nsensitivity = 1.0\n# now_playing = on | off (row in the overlay)\nnow_playing = on\n# now_playing_tap = on | off (center tap play/pause)\nnow_playing_tap = on\n# tap_movement = 0.03 (max tap travel, fraction of pad width)\ntap_movement = 0.03\n# now_playing_flicks = on | off (center flick next/previous)\nnow_playing_flicks = on\n# flick_distance = 0.10 (min flick travel, fraction of pad width)\nflick_distance = 0.10\n# animations = on | off (overlay motion; Windows reduced-motion wins)\nanimations = on\n# window_map = on | off (center dwell opens recent windows, slide, lift to switch)\nwindow_map = on\n# window_map_dwell_ms = 300 (still center press that opens the map)\nwindow_map_dwell_ms = 300\n# window_map_tiles = 8 (recent windows shown, 2-8)\nwindow_map_tiles = 8\n",
+                "# NoPilot config\n# arm_key = copilot | caps\narm_key = copilot\nedge_fraction = 0.12\nsensitivity = 1.0\n# now_playing = on | off (row in the overlay)\nnow_playing = on\n# now_playing_tap = on | off (center tap play/pause)\nnow_playing_tap = on\n# tap_movement = 0.03 (max tap travel, fraction of pad width)\ntap_movement = 0.03\n# now_playing_flicks = on | off (center flick next/previous)\nnow_playing_flicks = on\n# flick_distance = 0.10 (min flick travel, fraction of pad width)\nflick_distance = 0.10\n# animations = on | off (overlay motion; Windows reduced-motion wins)\nanimations = on\n# window_map = on | off (center dwell opens recent windows, slide, lift to switch)\nwindow_map = on\n# window_map_dwell_ms = 300 (still center press that opens the map)\nwindow_map_dwell_ms = 300\n# window_map_tiles = 8 (recent windows shown, 2-8)\nwindow_map_tiles = 8\n# window_map_slide = 0.075 (slide travel per tile, fraction of pad width; smaller is faster)\nwindow_map_slide = 0.075\n# window_map_alt_trick = off (last-resort Alt tap if switching is refused; synthetic key, leave off unless needed)\nwindow_map_alt_trick = off\n",
             );
             Config::default()
         }
@@ -4640,6 +4697,7 @@ pub fn run(probe: bool) -> i32 {
             reduced_motion: false,
             map_tiles: Vec::new(),
             map_open_at_ms: 0,
+            overlay_hidden_by_switch: false,
             dwell_timer_for: None,
             device: null_mut(),
             x_range: (0, 1000),
