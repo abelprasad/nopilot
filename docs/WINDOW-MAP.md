@@ -94,21 +94,30 @@ root owner) and stops at the first success:
 3. A zero-effect injected mouse move (0,0, cursor
    clipped, swallowed by our own mouse hook) to become
    the last input sender, then ask again.
-4. `AttachThreadInput` to the foreground thread, real
+4. Responsiveness probe first: a bounded `WM_NULL`
+   `SendMessageTimeout` to the target and foreground
+   windows. `IsHungAppWindow` only trips after about
+   5 s, but a synchronous raise waits on the other
+   thread, so a busy app must not stall the hooks. A
+   busy target skips the synchronous rungs below and
+   goes straight to the alt-tab path.
+5. `AttachThreadInput` to the foreground thread, real
    `BringWindowToTop`, ask again, detach. Then the same
    attached to the target thread. An attach is skipped
    only when that specific thread is hung, so escaping a
    frozen app cannot freeze NoPilot with it.
-5. Topmost toggle raise (unless already topmost or
+6. Topmost toggle raise (unless already topmost or
    hung), then ask again. Even if focus is refused, the
    window comes up where it can be seen.
-6. `SwitchToThisWindow`, the alt-tab/taskbar path:
+7. `SwitchToThisWindow`, the alt-tab/taskbar path:
    restores and activates in one step.
-7. Alt tap, only with `window_map_alt_trick = on`. Off
+8. Alt tap, only with `window_map_alt_trick = on`. Off
    by default: Win+Shift is already held, so it is a
-   synthetic chord and Alt can wake menu bars. It exists
+   synthetic chord, Alt can wake menu bars, and
+   Alt+Shift can switch keyboard layout where that
+   binding is enabled. It exists
    for a machine that refuses every cleaner rung.
-8. One retry after 40 ms, for a restore or activation
+9. One retry after 40 ms, for a restore or activation
    still in flight. One retry, never a storm.
 
 `AllowSetForegroundWindow` is not a rung: it grants

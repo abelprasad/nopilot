@@ -396,6 +396,8 @@ struct Codes {
     plain: Code,
     noop: Code,
     noop_fg: Code,
+    probe_t: Code,
+    probe_f: Code,
     att_fg: Code,
     attfg_fg: Code,
     att_tg: Code,
@@ -517,6 +519,19 @@ unsafe fn send_alt_tap() -> (i32, u32) {
     (sent as i32, GetLastError())
 }
 
+/// Is this window's thread processing messages right now?
+/// IsHungAppWindow only trips after about 5 s, but a
+/// synchronous raise waits on the target thread, and an app
+/// busy for 1-5 s would stall the hooks with it. A bounded
+/// WM_NULL probe separates busy from responsive; busy
+/// windows skip the synchronous rungs and go straight to
+/// the posted alt-tab path.
+unsafe fn responsive(hwnd: HWND) -> (bool, Code) {
+    let mut result: usize = 0;
+    let sent = SendMessageTimeoutW(hwnd, 0, 0, 0, SMTO_ABORTIFHUNG, 50, &mut result);
+    (sent != 0, Some((sent as i32, GetLastError())))
+}
+
 /// Attach our input queue to another thread, raise and
 /// foreground the target while attached, detach. Attaching
 /// to the foreground thread shares its foreground rights;
@@ -566,7 +581,7 @@ pub fn switch_to(hwnd: usize, alt_trick: bool) -> SwitchReport {
             ($ok:expr, $rung:expr) => {{
                 let ok = $ok;
                 let line = format!(
-                    "ok={} rung={} minimized={} hung_t={} hung_f={} popup={} fg0={} restore={} plain={} noop={} noop_fg={} att_fg={} attfg_fg={} att_tg={} atttg_fg={} topmost={} top_fg={} switchto={} alt={} alt_fg={} retry={} fg_match={} ms={}",
+                    "ok={} rung={} minimized={} hung_t={} hung_f={} popup={} fg0={} restore={} plain={} noop={} noop_fg={} probe_t={} probe_f={} att_fg={} attfg_fg={} att_tg={} atttg_fg={} topmost={} top_fg={} switchto={} alt={} alt_fg={} retry={} fg_match={} ms={}",
                     ok as u8,
                     $rung,
                     minimized as u8,
@@ -578,6 +593,8 @@ pub fn switch_to(hwnd: usize, alt_trick: bool) -> SwitchReport {
                     code_text(codes.plain),
                     code_text(codes.noop),
                     code_text(codes.noop_fg),
+                    code_text(codes.probe_t),
+                    code_text(codes.probe_f),
                     code_text(codes.att_fg),
                     code_text(codes.attfg_fg),
                     code_text(codes.att_tg),
@@ -653,10 +670,26 @@ pub fn switch_to(hwnd: usize, alt_trick: bool) -> SwitchReport {
         if poll_fg(target, focus, 1) {
             finish!(true, "noop");
         }
-        // Rung 3: share the foreground thread's input queue.
-        // Skipped only when that thread is the hung one.
+        // Synchronous rungs below wait on other threads, so
+        // probe first. A busy target skips straight to the
+        // posted alt-tab path; a busy foreground skips only
+        // its own attach.
+        let (target_responsive, probe_t) = if hung_t {
+            (false, None)
+        } else {
+            responsive(target)
+        };
+        codes.probe_t = probe_t;
         let foreground = GetForegroundWindow();
-        if !foreground.is_null() && IsHungAppWindow(foreground) == 0 {
+        let (foreground_responsive, probe_f) =
+            if foreground.is_null() || IsHungAppWindow(foreground) != 0 {
+                (false, None)
+            } else {
+                responsive(foreground)
+            };
+        codes.probe_f = probe_f;
+        // Rung 3: share the foreground thread's input queue.
+        if target_responsive && foreground_responsive {
             let mut pid: u32 = 0;
             let thread = GetWindowThreadProcessId(foreground, &mut pid);
             let (att, fg) = attach_attempt(thread, target, focus);
@@ -667,7 +700,7 @@ pub fn switch_to(hwnd: usize, alt_trick: bool) -> SwitchReport {
             }
         }
         // Rung 4: share the target thread's input queue.
-        if !hung_t {
+        if target_responsive {
             let mut pid: u32 = 0;
             let thread = GetWindowThreadProcessId(target, &mut pid);
             let (att, fg) = attach_attempt(thread, target, focus);
@@ -683,7 +716,7 @@ pub fn switch_to(hwnd: usize, alt_trick: bool) -> SwitchReport {
         // more from the top of the Z-order. Skipped when the
         // target is already topmost (toggling would demote
         // it) or hung (synchronous raise can block).
-        if !hung_t && GetWindowLongPtrW(target, GWL_EXSTYLE) & WS_EX_TOPMOST == 0 {
+        if target_responsive && GetWindowLongPtrW(target, GWL_EXSTYLE) & WS_EX_TOPMOST == 0 {
             let topmost = -1isize as HWND;
             let notopmost = -2isize as HWND;
             let ret = SetWindowPos(target, topmost, 0, 0, 0, 0, SWP_RAISE);
@@ -701,7 +734,8 @@ pub fn switch_to(hwnd: usize, alt_trick: bool) -> SwitchReport {
         // window, not the popup: alt-tab switches top-level
         // windows and a modal dialog comes with its owner.
         SwitchToThisWindow(target, 1);
-        codes.switchto = Some((1, GetLastError()));
+        // Returns nothing; 1/0 in the trace means called.
+        codes.switchto = Some((1, 0));
         if poll_fg(target, focus, 4) {
             finish!(true, "switchto");
         }
