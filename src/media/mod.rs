@@ -46,9 +46,7 @@ extern "system" {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetCurrentProcess() -> *mut c_void;
-    fn K32GetProcessMemoryInfo(process: *mut c_void, counters: *mut MemCounters, cb: u32) -> i32;
-    fn K32QueryWorkingSetEx(process: *mut c_void, info: *mut WsExInfo, cb: u32) -> i32;
-    fn VirtualQuery(addr: *const c_void, info: *mut MemBasicInfo, len: usize) -> usize;
+    fn K32GetProcessMemoryInfo(process: *mut c_void, counters: *mut c_void, cb: u32) -> i32;
     fn Sleep(ms: u32);
     fn PostMessageW(hwnd: *mut c_void, msg: u32, w: usize, l: isize) -> i32;
 }
@@ -389,7 +387,7 @@ fn session_info(session: &Com, is_current: bool) -> Result<SessionInfo, String> 
 
 #[repr(C)]
 #[derive(Default)]
-struct MemCounters {
+struct MemCountersEx2 {
     cb: u32,
     page_fault_count: u32,
     peak_working_set_size: usize,
@@ -401,76 +399,27 @@ struct MemCounters {
     pagefile_usage: usize,
     peak_pagefile_usage: usize,
     private_usage: usize,
-}
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct WsExInfo {
-    virtual_address: *mut c_void,
-    attributes: usize,
-}
-#[repr(C)]
-#[derive(Default)]
-struct MemBasicInfo {
-    base_address: *mut c_void,
-    allocation_base: *mut c_void,
-    allocation_protect: u32,
-    partition_id: u16,
-    region_size: usize,
-    state: u32,
-    protect: u32,
-    typ: u32,
+    private_working_set_size: usize,
+    shared_commit_usage: usize,
 }
 
-/// (private_usage, private_working_set, working_set) bytes.
-/// Private working set is the Task Manager number; private
-/// usage is the growth/leak signal. Method proven in bake-off.
+/// (private_usage, private_working_set, working_set) bytes via
+/// PROCESS_MEMORY_COUNTERS_EX2. Private working set is the
+/// Task Manager number; private usage is the growth signal.
 pub fn memory_counters() -> (usize, usize, usize) {
     unsafe {
-        let mut c = MemCounters::default();
-        c.cb = std::mem::size_of::<MemCounters>() as u32;
-        K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb);
-        let mut private_pages: usize = 0;
-        let mut addr: usize = 0x10000;
-        loop {
-            let mut mbi = MemBasicInfo::default();
-            let got = VirtualQuery(
-                addr as *const c_void,
-                &mut mbi,
-                std::mem::size_of::<MemBasicInfo>(),
-            );
-            if got == 0 {
-                break;
-            }
-            let base = mbi.base_address as usize;
-            let size = mbi.region_size;
-            if mbi.state == 0x1000 && size > 0 {
-                let pages = size / 4096;
-                let mut done = 0usize;
-                while done < pages {
-                    let chunk = (pages - done).min(1024);
-                    let mut infos = vec![WsExInfo::default(); chunk];
-                    for (i, info) in infos.iter_mut().enumerate() {
-                        info.virtual_address = (base + (done + i) * 4096) as *mut c_void;
-                    }
-                    let cb = (chunk * std::mem::size_of::<WsExInfo>()) as u32;
-                    if K32QueryWorkingSetEx(GetCurrentProcess(), infos.as_mut_ptr(), cb) != 0 {
-                        for info in &infos {
-                            let valid = info.attributes & 1 != 0;
-                            let shared = (info.attributes >> 15) & 1 != 0;
-                            if valid && !shared {
-                                private_pages += 1;
-                            }
-                        }
-                    }
-                    done += chunk;
-                }
-            }
-            addr = base + size;
-            if addr <= base || addr > 0x7FFF_FFFF_FFFF {
-                break;
-            }
-        }
-        (c.private_usage, private_pages * 4096, c.working_set_size)
+        let mut c = MemCountersEx2::default();
+        c.cb = std::mem::size_of::<MemCountersEx2>() as u32;
+        K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut c as *mut MemCountersEx2 as *mut c_void,
+            c.cb,
+        );
+        (
+            c.private_usage,
+            c.private_working_set_size,
+            c.working_set_size,
+        )
     }
 }
 
