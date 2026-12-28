@@ -329,8 +329,13 @@ pub struct MapGesture {
     last_y: f32,
     /// Frozen tile count, 0 while enumeration is pending.
     pub count: usize,
-    /// Index of the foreground window at open.
+    /// Index of the foreground window at open, or >= count
+    /// when the foreground window is not in the list (desktop
+    /// focused): then no tile is current and any lift switches.
     pub current: usize,
+    /// Tile the slide is relative to: current when present,
+    /// else the first tile.
+    anchor_idx: usize,
     pub highlight: usize,
     last_ms: u64,
 }
@@ -342,7 +347,7 @@ impl MapGesture {
         if self.count > 0 {
             self.highlight = window_map::map_highlight(
                 self.count,
-                self.current,
+                self.anchor_idx,
                 x - self.anchor_x,
                 y - self.anchor_y,
             );
@@ -634,7 +639,7 @@ impl Machine {
         let highlight = match pos {
             Some((x, y)) => window_map::map_highlight(
                 map.count,
-                map.current,
+                map.anchor_idx,
                 x - map.anchor_x,
                 y - map.anchor_y,
             ),
@@ -687,6 +692,7 @@ impl Machine {
             last_y: tap.last_y,
             count: 0,
             current: 0,
+            anchor_idx: 0,
             highlight: 0,
             last_ms: tap.start_ms,
         });
@@ -699,7 +705,8 @@ impl Machine {
     pub fn map_opened(&mut self, count: usize, current: usize) {
         if let Some(map) = &mut self.map {
             map.count = count;
-            map.current = current.min(count.saturating_sub(1));
+            map.current = current;
+            map.anchor_idx = if current < count { current } else { 0 };
             let (x, y) = (map.last_x, map.last_y);
             map.track(x, y);
         }
@@ -2359,6 +2366,21 @@ mod tests {
         assert_eq!(
             m.lift_contact(1, 1500, None, &cfg),
             Effect::WindowMapSwitch(1)
+        );
+    }
+
+    #[test]
+    fn window_map_no_current_window_lift_switches_first() {
+        let cfg = Config::default();
+        let mut m = Machine::default();
+        m.arm();
+        // Foreground not in list: current == count, highlight
+        // starts on tile 0 and lift switches to it.
+        open_map(&mut m, &cfg, 4, 4);
+        assert_eq!(m.map.map(|g| g.highlight), Some(0));
+        assert_eq!(
+            m.lift_contact(1, 1400, None, &cfg),
+            Effect::WindowMapSwitch(0)
         );
     }
 

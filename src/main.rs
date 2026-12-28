@@ -9,6 +9,8 @@ mod media;
 mod update;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+mod winmap;
 
 fn main() {
     let arg = std::env::args().nth(1).unwrap_or_default();

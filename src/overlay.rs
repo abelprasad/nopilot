@@ -453,8 +453,9 @@ fn draw_tiles(px: &mut [u32], width: u32, scale: f32, state: &OverlayState, map:
                     color = blend(color, rgb(0x0A84FF), outline * fade);
                 }
                 if i == map.current {
-                    // Current dot, bottom center of the tile.
-                    let (cx, cy) = (x + w / 2.0, y + h - 7.0 * scale);
+                    // Current dot, top-right corner of the tile,
+                    // clear of icon/title/app text below it.
+                    let (cx, cy) = (x + w - 8.0 * scale, y + 8.0 * scale);
                     let d = ((fx - cx).powi(2) + (fy - cy).powi(2)).sqrt();
                     color = blend(color, rgb(0x30D158), coverage(d - 2.5 * scale) * fade);
                 }
@@ -809,8 +810,8 @@ mod tests {
         assert!((edge & 0xFF) > 180, "outline blue: {edge:06X}");
         // Minimized tile 2 dimmer than a normal tile.
         assert_eq!(at(&px, w, 185, 150), 0x232325);
-        // Current dot at tile 0 bottom center is green.
-        let dot = at(&px, w, 45, 177);
+        // Current dot at tile 0 top-right is green.
+        let dot = at(&px, w, 69, 140);
         assert!((dot >> 8) & 0xFF > 150, "current dot: {dot:06X}");
         // Second row slot fixed; empty slots stay card bg.
         s.map = Some(MapView {
