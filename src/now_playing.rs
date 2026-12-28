@@ -157,10 +157,19 @@ pub fn pick_session(sessions: &[SessionInfo], sticky: Option<&str>) -> Option<us
         }
         return Some(i);
     }
+    // Sticky and current only win while actionable: paused
+    // with a title. A sticky session that ended (Stopped,
+    // Closed, untitled) must not pin a dead row over a usable
+    // paused session in another app, arm after arm.
+    let actionable = |s: &SessionInfo| {
+        s.status == PlaybackStatus::Paused && !s.title.is_empty() && !s.source.is_empty()
+    };
     if let Some(si) = sticky_idx {
-        return Some(si);
+        if actionable(&sessions[si]) {
+            return Some(si);
+        }
     }
-    if let Some(i) = sessions.iter().position(|s| s.is_current) {
+    if let Some(i) = sessions.iter().position(|s| s.is_current && actionable(s)) {
         return Some(i);
     }
     sessions.iter().position(|s| !s.title.is_empty())
@@ -408,6 +417,35 @@ mod tests {
         assert_eq!(pick_session(&[], Some("Brave")), None);
         let empty = vec![sess("Brave", "", PlaybackStatus::Closed, false)];
         assert_eq!(pick_session(&empty, None), None);
+    }
+
+    #[test]
+    fn pick_dead_sticky_does_not_pin_row() {
+        // Sticky session ended or lost its title: the usable
+        // paused current session wins instead of a dead row.
+        for status in [
+            PlaybackStatus::Stopped,
+            PlaybackStatus::Closed,
+            PlaybackStatus::Unknown,
+        ] {
+            let sessions = vec![
+                sess("Brave", "Video", status, false),
+                sess("Spotify", "Song", PlaybackStatus::Paused, true),
+            ];
+            assert_eq!(pick_session(&sessions, Some("Brave")), Some(1));
+        }
+        let untitled_sticky = vec![
+            sess("Brave", "", PlaybackStatus::Paused, false),
+            sess("Spotify", "Song", PlaybackStatus::Paused, true),
+        ];
+        assert_eq!(pick_session(&untitled_sticky, Some("Brave")), Some(1));
+        // Playing beats a paused sticky: user started the
+        // other app, row follows the music.
+        let other_playing = vec![
+            sess("Brave", "Video", PlaybackStatus::Paused, false),
+            sess("Spotify", "Song", PlaybackStatus::Playing, false),
+        ];
+        assert_eq!(pick_session(&other_playing, Some("Brave")), Some(1));
     }
 
     #[test]

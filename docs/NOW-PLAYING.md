@@ -99,7 +99,10 @@ session most recently playing or last controlled, kept in
 memory only and surviving disarm, so pause and play round-trip
 the same app. It replaced a Spotify-wins tie-break that
 flipped the row to a paused Spotify after pausing YouTube and
-started Spotify on the next tap. No brand preference anywhere.
+started Spotify on the next tap. No brand preference anywhere. Sticky and current only win
+while paused with a title, so an ended session cannot pin a
+dead row. Known limit: sticky is per app, so two sessions
+from the same browser are told apart only while one plays.
 Source label shows only when more than one session exists.
 
 ## Animations

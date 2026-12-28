@@ -218,7 +218,9 @@ fn worker_loop(commands: Receiver<Command>, replies: Sender<Reply>, notify_hwnd:
                 let result = transport(&displayed, generation, tap_generation, action, init_hr);
                 if result.is_ok() {
                     if let Some(src) = &displayed_source {
-                        sticky = Some(src.clone());
+                        if !src.is_empty() {
+                            sticky = Some(src.clone());
+                        }
                     }
                 }
                 send(Reply {
@@ -380,7 +382,7 @@ fn sample(
             // later pause (ours or theirs) keeps the row and
             // the controls on the app that was just playing.
             if let Some(i) = picked {
-                if infos[i].status == PlaybackStatus::Playing {
+                if infos[i].status == PlaybackStatus::Playing && !infos[i].source.is_empty() {
                     *sticky = Some(infos[i].source.clone());
                 }
             }
