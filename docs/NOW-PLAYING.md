@@ -1,11 +1,14 @@
 # Now playing
 
-Row in the hold-Copilot overlay: play/pause glyph, track
-title, artist, between the sliders and the stats rings. Dim
-"Nothing playing" row when no session exists, so the card
-height never jumps. A quick center tap on the pad plays or
-pauses the displayed session. A fast center flick right or
-left skips next or previous.
+Two-line row in the hold-Copilot overlay, between the
+sliders and the stats rings: play/pause glyph, track title
+on the first line, artist in smaller text under it. Long
+text ellipsizes per line, so a long title no longer pushes
+the artist out. When no session exists, or the session has
+no title, the row is one dim "Nothing playing" line at the
+same height, so the card never jumps. A quick center tap on
+the pad plays or pauses the displayed session. A fast center
+flick right or left skips next or previous.
 
 ## Center tap
 
@@ -103,7 +106,10 @@ started Spotify on the next tap. No brand preference anywhere. Sticky and curren
 while paused with a title, so an ended session cannot pin a
 dead row. Known limit: sticky is per app, so two sessions
 from the same browser are told apart only while one plays.
-Source label shows only when more than one session exists.
+Source label shows only when more than one session exists,
+right-aligned on the artist line. With no artist it takes
+the artist's place on the left. With one session and no
+artist the second line stays empty.
 
 ## Animations
 
