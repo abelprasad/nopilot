@@ -30,6 +30,7 @@ use bindings::{
     IGlobalSystemMediaTransportControlsSessionManagerStatics_Vtbl,
     IGlobalSystemMediaTransportControlsSessionManager_Vtbl,
     IGlobalSystemMediaTransportControlsSessionMediaProperties_Vtbl,
+    IGlobalSystemMediaTransportControlsSessionPlaybackControls_Vtbl,
     IGlobalSystemMediaTransportControlsSessionPlaybackInfo_Vtbl,
     IGlobalSystemMediaTransportControlsSession_Vtbl, IID_IAsyncInfo,
     IID_IGlobalSystemMediaTransportControlsSessionManagerStatics, IUnknown_Vtbl, IVectorView_Vtbl,
@@ -291,12 +292,16 @@ fn transport(
         match action {
             MediaAction::Play => (vt.TryPlayAsync)(session.0, &mut op),
             MediaAction::Pause => (vt.TryPauseAsync)(session.0, &mut op),
+            MediaAction::Next => (vt.TrySkipNextAsync)(session.0, &mut op),
+            MediaAction::Previous => (vt.TrySkipPreviousAsync)(session.0, &mut op),
         }
     };
     if hr < 0 || op.is_null() {
         return Err(match action {
             MediaAction::Play => "TryPlayAsync failed",
             MediaAction::Pause => "TryPauseAsync failed",
+            MediaAction::Next => "TrySkipNextAsync failed",
+            MediaAction::Previous => "TrySkipPreviousAsync failed",
         });
     }
     // Commands get a longer cap than reads; a hung player must
@@ -576,13 +581,31 @@ fn session_info(session: &Com, is_current: bool) -> Result<SessionInfo, &'static
         let ivt = info.vtbl::<IGlobalSystemMediaTransportControlsSessionPlaybackInfo_Vtbl>();
         let mut status = PlaybackStatusRaw::Closed;
         (ivt.PlaybackStatus)(info.0, &mut status);
-        let info_out = SessionInfo::new(
+        let mut info_out = SessionInfo::new(
             &source,
             &title,
             &artist,
             PlaybackStatus::from_raw(status.0),
             is_current,
         );
+        // Controls gate the flicks: browser sessions report
+        // next/previous disabled, and the row must know before
+        // a flick fires. Bool out-params are one byte in the
+        // WinRT ABI; read them as u8, never Rust bool.
+        let mut controls_ptr = null_mut();
+        if (ivt.Controls)(info.0, &mut controls_ptr) >= 0 && !controls_ptr.is_null() {
+            let controls = Com(controls_ptr);
+            let cvt =
+                controls.vtbl::<IGlobalSystemMediaTransportControlsSessionPlaybackControls_Vtbl>();
+            let mut next: u8 = 0;
+            if (cvt.IsNextEnabled)(controls.0, &mut next as *mut u8 as *mut bool) >= 0 {
+                info_out.next_enabled = next != 0;
+            }
+            let mut prev: u8 = 0;
+            if (cvt.IsPreviousEnabled)(controls.0, &mut prev as *mut u8 as *mut bool) >= 0 {
+                info_out.prev_enabled = prev != 0;
+            }
+        }
         Ok(info_out)
     }
 }
@@ -645,12 +668,14 @@ pub fn selftest_lines() -> String {
             let empty = Snapshot::default();
             let snap = reply.snapshot.as_ref().unwrap_or(&empty);
             out += &format!(
-                "now playing: sessions={} status={:?} source={:?} title_len={} artist_len={} sample_ms={ms:.1} error={:?}\n",
+                "now playing: sessions={} status={:?} source={:?} title_len={} artist_len={} next={} prev={} sample_ms={ms:.1} error={:?}\n",
                 snap.session_count,
                 snap.status.map(|s| s.name()),
                 snap.source_label,
                 snap.title.chars().count(),
                 snap.artist.chars().count(),
+                snap.next_enabled,
+                snap.prev_enabled,
                 reply.error,
             );
         }
