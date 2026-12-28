@@ -160,6 +160,15 @@ fn worker_loop(commands: Receiver<Command>, replies: Sender<Reply>, notify_hwnd:
     // while armed so a tap controls the displayed session;
     // released on disarm with the manager.
     let mut displayed: Option<Com> = None;
+    // Source app id of the displayed session, and the sticky
+    // session controls stick to: most recently playing or last
+    // controlled by us. Memory only, never disk, and it
+    // survives Release so pause on one arm and play on the
+    // next still round-trip the same app. Without it, pausing
+    // YouTube flipped the row to a paused Spotify and the
+    // next tap started Spotify.
+    let mut displayed_source: Option<String> = None;
+    let mut sticky: Option<String> = None;
     let mut generation: u64 = 0;
     let send = |reply: Reply| {
         let _ = replies.send(reply);
@@ -185,7 +194,13 @@ fn worker_loop(commands: Receiver<Command>, replies: Sender<Reply>, notify_hwnd:
                 generation: sample_generation,
             } => {
                 generation = sample_generation;
-                let (snapshot, error) = sample(&mut manager, &mut displayed, init_hr);
+                let (snapshot, error) = sample(
+                    &mut manager,
+                    &mut displayed,
+                    &mut displayed_source,
+                    &mut sticky,
+                    init_hr,
+                );
                 send(Reply {
                     generation,
                     seq: 0,
@@ -201,6 +216,11 @@ fn worker_loop(commands: Receiver<Command>, replies: Sender<Reply>, notify_hwnd:
                 action,
             } => {
                 let result = transport(&displayed, generation, tap_generation, action, init_hr);
+                if result.is_ok() {
+                    if let Some(src) = &displayed_source {
+                        sticky = Some(src.clone());
+                    }
+                }
                 send(Reply {
                     generation: tap_generation,
                     seq,
@@ -241,7 +261,13 @@ fn worker_loop(commands: Receiver<Command>, replies: Sender<Reply>, notify_hwnd:
                             }
                         }
                     }
-                    let (snapshot, error) = sample(&mut manager, &mut displayed, init_hr);
+                    let (snapshot, error) = sample(
+                        &mut manager,
+                        &mut displayed,
+                        &mut displayed_source,
+                        &mut sticky,
+                        init_hr,
+                    );
                     send(Reply {
                         generation: tap_generation,
                         seq,
@@ -255,6 +281,10 @@ fn worker_loop(commands: Receiver<Command>, replies: Sender<Reply>, notify_hwnd:
             Command::Release => {
                 manager = None;
                 displayed = None;
+                displayed_source = None;
+                // sticky deliberately survives: it is one app
+                // id string in memory, and it is what makes
+                // pause/play round-trip across arms.
                 generation = 0;
             }
             Command::Shutdown => break,
@@ -320,10 +350,13 @@ fn transport(
 fn sample(
     manager: &mut Option<Com>,
     displayed: &mut Option<Com>,
+    displayed_source: &mut Option<String>,
+    sticky: &mut Option<String>,
     init_hr: HRESULT,
 ) -> (Snapshot, Option<&'static str>) {
     if init_hr < 0 {
         *displayed = None;
+        *displayed_source = None;
         return (Snapshot::default(), Some("RoInitialize failed"));
     }
     if manager.is_none() {
@@ -331,6 +364,7 @@ fn sample(
             Ok(m) => *manager = Some(m),
             Err(e) => {
                 *displayed = None;
+                *displayed_source = None;
                 return (Snapshot::default(), Some(e));
             }
         }
@@ -339,12 +373,23 @@ fn sample(
     match read_sessions(mgr) {
         Ok(pairs) => {
             let infos: Vec<SessionInfo> = pairs.iter().map(|(_, info)| info.clone()).collect();
-            *displayed = pick_session(&infos).map(|i| pairs[i].0.add_ref());
-            (Snapshot::from_sessions(&infos), None)
+            let picked = pick_session(&infos, sticky.as_deref());
+            *displayed = picked.map(|i| pairs[i].0.add_ref());
+            *displayed_source = picked.map(|i| infos[i].source.clone());
+            // A playing pick becomes the sticky session, so a
+            // later pause (ours or theirs) keeps the row and
+            // the controls on the app that was just playing.
+            if let Some(i) = picked {
+                if infos[i].status == PlaybackStatus::Playing {
+                    *sticky = Some(infos[i].source.clone());
+                }
+            }
+            (Snapshot::from_sessions(&infos, sticky.as_deref()), None)
         }
         Err(e) => {
             *manager = None;
             *displayed = None;
+            *displayed_source = None;
             (Snapshot::default(), Some(e))
         }
     }

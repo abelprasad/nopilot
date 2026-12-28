@@ -126,27 +126,39 @@ impl SessionInfo {
             toggle_enabled: false,
         }
     }
-
-    fn is_spotify(&self) -> bool {
-        self.source.to_ascii_lowercase().contains("spotify")
-    }
 }
 
-/// Pick the session the row shows. Proven on device Dec 28, 2026:
-/// playing first, Spotify wins a playing tie over a browser,
-/// then the current session, then the first titled one.
-pub fn pick_session(sessions: &[SessionInfo]) -> Option<usize> {
+/// Pick the session the row shows and controls stick to.
+///
+/// `sticky` is the source app id of the session that was most
+/// recently playing or last controlled by us, remembered in
+/// memory only. It exists because of a real bug: pausing
+/// YouTube left Brave and Spotify both Paused, a brand
+/// tie-break flipped the row to Spotify, and the next tap
+/// started Spotify. Controls must round-trip the session the
+/// user was just using, never a preferred brand.
+///
+/// Order: a Playing session (the sticky one if several play),
+/// then the sticky session while it still exists, then the
+/// system current session, then the first titled one.
+pub fn pick_session(sessions: &[SessionInfo], sticky: Option<&str>) -> Option<usize> {
+    let sticky_idx = sticky.and_then(|src| sessions.iter().position(|s| s.source == src));
     let playing: Vec<usize> = sessions
         .iter()
         .enumerate()
         .filter(|(_, s)| s.status == PlaybackStatus::Playing)
         .map(|(i, _)| i)
         .collect();
-    if let Some(&i) = playing.iter().find(|&&i| sessions[i].is_spotify()) {
+    if let Some(&i) = playing.first() {
+        if let Some(si) = sticky_idx {
+            if playing.contains(&si) {
+                return Some(si);
+            }
+        }
         return Some(i);
     }
-    if let Some(&i) = playing.first() {
-        return Some(i);
+    if let Some(si) = sticky_idx {
+        return Some(si);
     }
     if let Some(i) = sessions.iter().position(|s| s.is_current) {
         return Some(i);
@@ -172,8 +184,8 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    pub fn from_sessions(sessions: &[SessionInfo]) -> Self {
-        match pick_session(sessions) {
+    pub fn from_sessions(sessions: &[SessionInfo], sticky: Option<&str>) -> Self {
+        match pick_session(sessions, sticky) {
             Some(i) => {
                 let s = &sessions[i];
                 Self {
@@ -324,9 +336,43 @@ mod tests {
     }
 
     #[test]
-    fn pick_playing_first_spotify_wins_tie() {
-        // Device-proven Dec 28: Brave playing + Spotify playing
-        // picks Spotify; Brave playing + Spotify paused picks Brave.
+    fn pick_playing_first_no_brand_tiebreak() {
+        // Brave playing + Spotify paused picks Brave, and the
+        // reverse picks Spotify. Playing wins, brand does not.
+        let brave_only = vec![
+            sess("Brave", "Video", PlaybackStatus::Playing, false),
+            sess("Spotify", "Song", PlaybackStatus::Paused, true),
+        ];
+        assert_eq!(pick_session(&brave_only, None), Some(0));
+        let spotify_only = vec![
+            sess("Brave", "Video", PlaybackStatus::Paused, true),
+            sess("Spotify", "Song", PlaybackStatus::Playing, false),
+        ];
+        assert_eq!(pick_session(&spotify_only, None), Some(1));
+    }
+
+    #[test]
+    fn pick_sticky_round_trips_pause_and_play() {
+        // The reported bug: YouTube playing, Spotify paused in
+        // the background. Tap pauses YouTube, now both are
+        // Paused, and the pick must stay on Brave so the next
+        // tap resumes YouTube instead of starting Spotify.
+        let yt_playing = vec![
+            sess("Spotify", "Song", PlaybackStatus::Paused, true),
+            sess("Brave", "Video", PlaybackStatus::Playing, false),
+        ];
+        assert_eq!(pick_session(&yt_playing, None), Some(1));
+        let both_paused = vec![
+            sess("Spotify", "Song", PlaybackStatus::Paused, true),
+            sess("Brave", "Video", PlaybackStatus::Paused, false),
+        ];
+        assert_eq!(pick_session(&both_paused, Some("Brave")), Some(1));
+        // Same round-trip the other way: Spotify was playing.
+        assert_eq!(pick_session(&both_paused, Some("Spotify")), Some(0));
+    }
+
+    #[test]
+    fn pick_both_playing_last_controlled_wins() {
         let both = vec![
             sess("Brave", "Video", PlaybackStatus::Playing, true),
             sess(
@@ -336,34 +382,37 @@ mod tests {
                 false,
             ),
         ];
-        assert_eq!(pick_session(&both), Some(1));
-        let brave_only = vec![
-            sess("Brave", "Video", PlaybackStatus::Playing, false),
-            sess("Spotify", "Song", PlaybackStatus::Paused, true),
-        ];
-        assert_eq!(pick_session(&brave_only), Some(0));
+        assert_eq!(pick_session(&both, Some("Brave")), Some(0));
+        assert_eq!(
+            pick_session(&both, Some("SpotifyAB.SpotifyMusic_x!Spotify")),
+            Some(1)
+        );
+        // No memory yet: first playing, no brand preference.
+        assert_eq!(pick_session(&both, None), Some(0));
     }
 
     #[test]
-    fn pick_current_then_titled_then_none() {
+    fn pick_sticky_gone_falls_back() {
         let paused = vec![
             sess("Brave", "Video", PlaybackStatus::Paused, false),
             sess("Spotify", "Song", PlaybackStatus::Paused, true),
         ];
-        assert_eq!(pick_session(&paused), Some(1));
-        let untitled_current = vec![
+        // Sticky session closed: current session wins.
+        assert_eq!(pick_session(&paused, Some("Firefox")), Some(1));
+        assert_eq!(pick_session(&paused, None), Some(1));
+        let untitled = vec![
             sess("Brave", "", PlaybackStatus::Paused, false),
             sess("Spotify", "Song", PlaybackStatus::Paused, false),
         ];
-        assert_eq!(pick_session(&untitled_current), Some(1));
-        assert_eq!(pick_session(&[]), None);
+        assert_eq!(pick_session(&untitled, None), Some(1));
+        assert_eq!(pick_session(&[], Some("Brave")), None);
         let empty = vec![sess("Brave", "", PlaybackStatus::Closed, false)];
-        assert_eq!(pick_session(&empty), None);
+        assert_eq!(pick_session(&empty, None), None);
     }
 
     #[test]
     fn snapshot_nothing_playing() {
-        let snap = Snapshot::from_sessions(&[]);
+        let snap = Snapshot::from_sessions(&[], None);
         assert_eq!(snap.status, None);
         assert!(!snap.is_playing());
         assert_eq!(snap.row_text(40), "Nothing playing");
@@ -487,7 +536,7 @@ mod tests {
         let mut brave = sess("Brave", "Video", PlaybackStatus::Playing, true);
         brave.next_enabled = false;
         brave.prev_enabled = false;
-        let row = Snapshot::from_sessions(&[brave]);
+        let row = Snapshot::from_sessions(&[brave], None);
         assert!(!row.next_enabled && !row.prev_enabled);
         assert_eq!(row.flick_action(true), None);
     }
