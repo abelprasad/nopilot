@@ -56,8 +56,10 @@ and offers restart. Design: `docs/UPDATER.md`.
 2. Slide a finger along the left edge for brightness, right edge for volume.
 3. Quick-tap the center of the pad to play or pause the track
    in the now-playing row. Flick right for the next track,
-   left for the previous one. A slow press does nothing on
-   purpose; that dwell is saved for later.
+   left for the previous one. Press the center and hold still
+   instead, and Window map shows your recent windows as
+   tiles: slide to highlight one, lift to switch to it.
+   Release the key first and nothing switches.
 4. The overlay is simple: an orange brightness slider, a blue
    volume slider, a now-playing row (current track), CPU/Memory/
    Battery percent rings, and WiFi, Bluetooth, and uptime under.
@@ -107,6 +109,9 @@ tap_movement = 0.03
 now_playing_flicks = on
 flick_distance = 0.10
 animations = on
+window_map = on
+window_map_dwell_ms = 300
+window_map_tiles = 8
 ```
 
 Sliders are relative: finger position on the pad means nothing, only
